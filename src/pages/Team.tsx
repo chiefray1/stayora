@@ -143,10 +143,13 @@ export default function Team() {
   const targetPlan = nextPlan ?? planFor("professional");
 
   const describeAccount = (account: AccountSummary) => {
-    const isOwner = account.role === "Superadmin";
+    const isSuperadmin = account.role === "Superadmin";
+    const isOwner =
+      isSuperadmin && account.email.toLowerCase() === currentTenant.ownerEmail.toLowerCase();
+    const isPlatformOperator = isSuperadmin && !isOwner;
     const isSelf = account.email.toLowerCase() === user?.email?.toLowerCase();
     const roleRecord = db.roles.find((role) => role.name.toLowerCase() === account.role.toLowerCase());
-    const roleModules = isOwner ? plan.modules.length : roleRecord?.permissions.length ?? 0;
+    const roleModules = isSuperadmin ? plan.modules.length : roleRecord?.permissions.length ?? 0;
     const added = account.createdAt
       ? new Date(account.createdAt).toLocaleDateString("en-GB", {
           day: "numeric",
@@ -154,7 +157,7 @@ export default function Team() {
           year: "numeric",
         })
       : "—";
-    return { isOwner, isSelf, roleModules, added };
+    return { isOwner, isPlatformOperator, isSelf, roleModules, added };
   };
 
   return (
@@ -276,7 +279,7 @@ export default function Team() {
             </thead>
             <tbody>
               {accounts.map((account) => {
-                const { isOwner, isSelf, roleModules, added } = describeAccount(account);
+                const { isOwner, isPlatformOperator, isSelf, roleModules, added } = describeAccount(account);
                 return (
                   <tr key={account.email}>
                     <td>
@@ -286,22 +289,24 @@ export default function Team() {
                     <td>
                       <span className={cn(
                         "inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold",
-                        isOwner ? "bg-primary/10 text-gold" : "bg-muted text-muted-foreground",
+                        isOwner || isPlatformOperator ? "bg-primary/10 text-gold" : "bg-muted text-muted-foreground",
                       )}>
                         {account.role}
                       </span>
                     </td>
                     <td className="text-xs text-muted-foreground">
-                      {isOwner ? "All modules in the package" : `${roleModules} module${roleModules === 1 ? "" : "s"} in this role`}
+                      {isOwner || isPlatformOperator
+                        ? "All modules in the package"
+                        : `${roleModules} module${roleModules === 1 ? "" : "s"} in this role`}
                     </td>
                     <td className="text-xs text-muted-foreground">{added}</td>
                     <td>
                       <StatusPill status={account.disabled ? "inactive" : "active"} />
                     </td>
                     <td className="text-right">
-                      {isOwner || isSelf ? (
+                      {isOwner || isPlatformOperator || isSelf ? (
                         <span className="text-[10px] font-semibold text-muted-foreground">
-                          {isOwner ? "Owner" : "You"}
+                          {isOwner ? "Owner" : isPlatformOperator ? "Platform admin" : "You"}
                         </span>
                       ) : (
                         <Button size="sm" variant="ghost" onClick={() => remove(account.email, account.name)}>
@@ -325,7 +330,7 @@ export default function Team() {
 
         <ul className="divide-y divide-border md:hidden">
           {accounts.map((account) => {
-            const { isOwner, isSelf, roleModules, added } = describeAccount(account);
+            const { isOwner, isPlatformOperator, isSelf, roleModules, added } = describeAccount(account);
             return (
               <li key={account.email} className="px-3.5 py-3">
                 <div className="flex items-start justify-between gap-3">
@@ -336,7 +341,7 @@ export default function Team() {
                   <span
                     className={cn(
                       "inline-flex shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold",
-                      isOwner ? "bg-primary/10 text-gold" : "bg-muted text-muted-foreground",
+                      isOwner || isPlatformOperator ? "bg-primary/10 text-gold" : "bg-muted text-muted-foreground",
                     )}
                   >
                     {account.role}
@@ -346,7 +351,7 @@ export default function Team() {
                   <div>
                     <p className="uppercase tracking-wide text-muted-foreground">Access</p>
                     <p className="mt-0.5 text-foreground/80">
-                      {isOwner
+                      {isOwner || isPlatformOperator
                         ? "All modules in the package"
                         : `${roleModules} module${roleModules === 1 ? "" : "s"} in this role`}
                     </p>
@@ -358,9 +363,9 @@ export default function Team() {
                 </div>
                 <div className="mt-2 flex items-center justify-between gap-2">
                   <StatusPill status={account.disabled ? "inactive" : "active"} />
-                  {isOwner || isSelf ? (
+                  {isOwner || isPlatformOperator || isSelf ? (
                     <span className="text-[10px] font-semibold text-muted-foreground">
-                      {isOwner ? "Owner" : "You"}
+                      {isOwner ? "Owner" : isPlatformOperator ? "Platform admin" : "You"}
                     </span>
                   ) : (
                     <Button size="sm" variant="ghost" onClick={() => remove(account.email, account.name)}>

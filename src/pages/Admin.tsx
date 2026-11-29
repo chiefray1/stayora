@@ -1032,7 +1032,9 @@ export default function Admin() {
               </thead>
               <tbody>
                 {filteredAccounts.map(({ tenant, account }) => {
-                  const isOwner = account.role === "Superadmin";
+                  const isSuperadmin = account.role === "Superadmin";
+                  const isOwner =
+                    isSuperadmin && account.email.toLowerCase() === tenant.ownerEmail.toLowerCase();
                   return (
                     <tr key={`${tenant.id}-${account.email}`}>
                       <td>
@@ -1043,7 +1045,7 @@ export default function Admin() {
                       <td>
                         <span className={cn(
                           "inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold",
-                          isOwner ? "bg-primary/10 text-gold" : "bg-muted text-muted-foreground",
+                          isSuperadmin ? "bg-primary/10 text-gold" : "bg-muted text-muted-foreground",
                         )}>
                           {account.role}
                         </span>
@@ -1064,7 +1066,7 @@ export default function Admin() {
                           >
                             <KeyRound className="size-3.5" /> Reset
                           </Button>
-                          {!isOwner && (
+                          {!isSuperadmin && (
                             <>
                               <Button
                                 size="sm"
@@ -1085,7 +1087,11 @@ export default function Admin() {
                               </Button>
                             </>
                           )}
-                          {isOwner && <span className="px-2 text-[10px] font-semibold text-muted-foreground">Owner</span>}
+                          {isSuperadmin && (
+                            <span className="px-2 text-[10px] font-semibold text-muted-foreground">
+                              {isOwner ? "Owner" : "Platform admin"}
+                            </span>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -1102,7 +1108,9 @@ export default function Admin() {
 
           <ul className="divide-y divide-border md:hidden">
             {filteredAccounts.map(({ tenant, account }) => {
-              const isOwner = account.role === "Superadmin";
+              const isSuperadmin = account.role === "Superadmin";
+              const isOwner =
+                isSuperadmin && account.email.toLowerCase() === tenant.ownerEmail.toLowerCase();
               return (
                 <li key={`${tenant.id}-${account.email}`} className="px-3.5 py-3">
                   <div className="flex items-start justify-between gap-3">
@@ -1128,7 +1136,7 @@ export default function Admin() {
                     >
                       <KeyRound className="size-3.5" /> Reset password
                     </Button>
-                    {!isOwner ? (
+                    {!isSuperadmin ? (
                       <>
                         <Button
                           size="sm"
@@ -1149,7 +1157,9 @@ export default function Admin() {
                         </Button>
                       </>
                     ) : (
-                      <span className="px-1 text-[10px] font-semibold text-muted-foreground">Workspace owner</span>
+                      <span className="px-1 text-[10px] font-semibold text-muted-foreground">
+                        {isOwner ? "Workspace owner" : "Platform admin"}
+                      </span>
                     )}
                   </div>
                 </li>

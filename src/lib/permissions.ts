@@ -45,8 +45,11 @@ const ACCOUNT_PATHS = ["/profile", "/settings"];
 /**
  * Platform operators may switch between every hotel workspace and open the
  * tenant console. A hotel's own Superadmin is scoped to that hotel only.
+ *
+ * Keep this in sync with `PLATFORM_OPERATOR` in `lib/auth.tsx`, which seeds the
+ * operator login into the showcase workspaces.
  */
-export const PLATFORM_ADMIN_EMAILS = ["admin@stayora.ng"];
+export const PLATFORM_ADMIN_EMAILS = ["cosmicdataltd@gmail.com"];
 
 export const isPlatformAdmin = (email?: string) =>
   Boolean(email && PLATFORM_ADMIN_EMAILS.includes(email.trim().toLowerCase()));

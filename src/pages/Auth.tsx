@@ -14,7 +14,7 @@ import {
   Sparkles,
   Users,
 } from "lucide-react";
-import { demoAccountsFor, useAuth } from "../lib/auth";
+import { DEMO_TENANT_IDS, demoAccountsFor, PLATFORM_OPERATOR, useAuth } from "../lib/auth";
 import { totalRooms, useTenant } from "../lib/tenants";
 import { TIER_LABEL } from "../lib/plans";
 import { Button, Field, Input, Modal, Select } from "../components/ui";
@@ -47,7 +47,7 @@ export default function Auth() {
   const [resetNotice, setResetNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [resetBusy, setResetBusy] = useState(false);
-  const showDemo = ["tnt-stayora-lagos", "tnt-stayora-abuja", "tnt-zuri-nairobi"].includes(currentTenant.id);
+  const showDemo = DEMO_TENANT_IDS.includes(currentTenant.id);
 
   useEffect(() => {
     if (user) navigate(from, { replace: true });
@@ -267,19 +267,19 @@ export default function Auth() {
                   ? "Use one of the seeded demo accounts below. Staff accounts in real workspaces are invited by the Superadmin."
                   : "Sign in with the owner email and password used when this workspace was created. Staff sign-ins are invited from Team & access."}
               </p>
-              {showDemo && (
-                <div className="mt-2 flex flex-wrap gap-1.5">
-                  {[
-                    { label: "Superadmin", email: demoAccountsFor(currentTenant.ownerEmail)[0].email },
-                    { label: "Manager", email: demoAccountsFor(currentTenant.ownerEmail)[1].email },
-                    { label: "Front desk", email: demoAccountsFor(currentTenant.ownerEmail)[2].email },
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {showDemo &&
+                  [
+                    { label: "Superadmin", email: demoAccountsFor(currentTenant.ownerEmail)[0].email, password: "stayora" },
+                    { label: "Manager", email: demoAccountsFor(currentTenant.ownerEmail)[1].email, password: "stayora" },
+                    { label: "Front desk", email: demoAccountsFor(currentTenant.ownerEmail)[2].email, password: "stayora" },
                   ].map((account) => (
                     <button
                       key={account.email}
                       type="button"
                       onClick={() => {
                         setEmail(account.email);
-                        setPassword("stayora");
+                        setPassword(account.password);
                         setError("");
                         setNotice("");
                       }}
@@ -288,8 +288,21 @@ export default function Auth() {
                       {account.label}
                     </button>
                   ))}
-                </div>
-              )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const demoWorkspace = tenants.find((tenant) => DEMO_TENANT_IDS.includes(tenant.id));
+                    if (!showDemo && demoWorkspace) switchTenant(demoWorkspace.id);
+                    setEmail(PLATFORM_OPERATOR.email);
+                    setPassword(PLATFORM_OPERATOR.password);
+                    setError("");
+                    setNotice("");
+                  }}
+                  className="rounded-full border border-primary/40 bg-primary/10 px-2.5 py-1 text-[10px] font-semibold text-gold transition hover:border-primary/60"
+                >
+                  Platform admin
+                </button>
+              </div>
             </div>
 
             <p className="mt-6 text-center text-[11px] leading-5 text-muted-foreground">

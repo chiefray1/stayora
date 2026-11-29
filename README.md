@@ -29,8 +29,9 @@ entitlements and an add-on marketplace.
 ## Platform administration
 
 - The **Admin console** (`/admin`) is the operator view of the whole platform. It is restricted to
-  `admin@stayora.ng` (see `PLATFORM_ADMIN_EMAILS`), so a hotel's own Superadmin never sees another
-  hotel's users or data.
+  `cosmicdataltd@gmail.com` (see `PLATFORM_ADMIN_EMAILS`), so a hotel's own Superadmin never sees
+  another hotel's users or data. Sign in with `cosmicdataltd@gmail.com` / `Glorified198418$` — the
+  operator login is seeded into every demo workspace.
 - Overview: workspace and user counts, MRR, plan distribution, workspaces needing attention and
   recent signups.
 - Workspaces: create a workspace with its owner (the owner becomes that workspace's Superadmin),
@@ -80,3 +81,8 @@ npm run build
 | Zuri Nairobi | Free | `ada.obi@zurihouse.co.ke` |
 
 Password for all demo accounts: `stayora`.
+
+**Platform operator (admin console):** `cosmicdataltd@gmail.com` / `Glorified198418$`. This account
+is seeded as an extra Superadmin in each demo workspace and is the only one allowed into `/admin`,
+`/tenants` and `/platform`. The Lagos owner `admin@stayora.ng` remains the hotel Superadmin but is
+not a platform operator.

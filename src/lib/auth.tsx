@@ -107,10 +107,27 @@ const DEMO_PASSWORD = "stayora";
 /** Seeded showcase workspaces — only these get demo staff accounts created automatically. */
 export const DEMO_TENANT_IDS = ["tnt-stayora-lagos", "tnt-stayora-abuja", "tnt-zuri-nairobi"];
 
+/**
+ * Platform operator login seeded into the showcase workspaces. The email must
+ * also appear in `PLATFORM_ADMIN_EMAILS` (lib/permissions.ts) to unlock the
+ * platform console.
+ */
+export const PLATFORM_OPERATOR = {
+  email: "cosmicdataltd@gmail.com",
+  name: "Platform Operator",
+  password: "Glorified198418$",
+} as const;
+
 const DEMO_ACCOUNTS = (domain: string): AuthAccount[] => [
   { email: `admin@${domain}`, name: "Ada Admin", role: "Superadmin", password: DEMO_PASSWORD },
   { email: `manager@${domain}`, name: "Ngozi Manager", role: "Manager", password: DEMO_PASSWORD },
   { email: `ada.obi@${domain}`, name: "Ada Obi", role: "Front desk", password: DEMO_PASSWORD },
+  {
+    email: PLATFORM_OPERATOR.email,
+    name: PLATFORM_OPERATOR.name,
+    role: "Superadmin",
+    password: PLATFORM_OPERATOR.password,
+  },
 ];
 
 export const demoAccountsFor = (ownerEmail: string) =>
@@ -280,6 +297,36 @@ export function ensureDemoWorkspaceAccounts(tenantId: string, ownerEmail: string
       ]),
     ),
   );
+  return true;
+}
+
+/**
+ * Guarantee the platform operator can sign in to a showcase workspace. Adds the
+ * operator login when missing, or promotes/repairs it when it already exists.
+ * Workspaces without accounts are left alone so the normal demo seed runs.
+ */
+export function ensurePlatformOperatorAccount(tenantId: string): boolean {
+  if (!DEMO_TENANT_IDS.includes(tenantId)) return false;
+  const accounts = readAccounts(tenantId);
+  if (Object.keys(accounts).length === 0) return false;
+
+  const key = normalizeEmail(PLATFORM_OPERATOR.email);
+  const existing = accounts[key];
+  const hasPassword = Boolean(existing?.password || existing?.passwordHash);
+  if (existing && existing.role === "Superadmin" && !existing.disabled && hasPassword) {
+    return false;
+  }
+
+  accounts[key] = {
+    ...(existing ?? {}),
+    email: key,
+    name: existing?.name ?? PLATFORM_OPERATOR.name,
+    role: "Superadmin",
+    createdAt: existing?.createdAt ?? new Date().toISOString(),
+    disabled: false,
+    ...(hasPassword ? {} : { password: PLATFORM_OPERATOR.password }),
+  };
+  writeAccounts(tenantId, accounts);
   return true;
 }
 
@@ -481,6 +528,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let cancelled = false;
     const prepareAccounts = async () => {
+      const operatorAdded = ensurePlatformOperatorAccount(tenantId);
       const accounts = readAccounts(tenantId);
       if (Object.keys(accounts).length === 0) {
         // Self-serve workspaces start with only the owner account. Demo workspaces
@@ -499,7 +547,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return;
       }
 
-      let changed = false;
+      let changed = operatorAdded;
       for (const [email, account] of Object.entries(accounts)) {
         if (!account.password) continue;
         try {
@@ -527,6 +575,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       cancelled = true;
     };
   }, [tenantId, currentTenant.ownerEmail, refreshAccounts]);
+
+  // Browsers that seeded the showcase workspaces before the operator login
+  // existed still need it. Add it to every demo workspace up front so the
+  // operator can sign in from any of them.
+  useEffect(() => {
+    const added = DEMO_TENANT_IDS.reduce(
+      (changed, id) => ensurePlatformOperatorAccount(id) || changed,
+      false,
+    );
+    if (added) refreshAccounts();
+  }, [refreshAccounts]);
 
   useEffect(() => {
     if (user) localStorage.setItem(sessionKey(user.tenantId), JSON.stringify(user));
