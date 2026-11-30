@@ -35,9 +35,15 @@ entitlements and an add-on marketplace.
 - Overview: workspace and user counts, MRR, plan distribution, workspaces needing attention and
   recent signups.
 - Workspaces: create a workspace with its owner (the owner becomes that workspace's Superadmin),
-  search and filter by plan or status, change a package, suspend or reactivate access, open the
-  workspace, export the list as CSV, or delete a workspace with all of its users, data, sessions and
-  billing records.
+  search and filter by plan or status, open or edit a workspace, deactivate/reactivate access, export
+  the list as CSV, or delete a workspace with all of its users, data, sessions and billing records.
+- Subscriptions: one row per workspace with its plan, billing cycle, status, access end date and
+  monthly value. **Adjust** opens a no-code form where an operator can change the plan, monthly or
+  yearly billing, subscription status (free, trial, active, past due, cancelled, expired, suspended),
+  access end date and auto-renew, or extend access by 30/90 days or a year. **Deactivate** pauses the
+  whole hotel behind a "Workspace deactivated" screen while keeping every room, booking, guest and
+  billing record; **Activate** restores it in one click. Everything is mirrored to the hotel's
+  Subscription & billing page and the platform activity feed.
 - Users: a single directory across every workspace with search and filters by workspace, role and
   status. Operators can add a login, reset a password (signing that user out everywhere), change a
   role, disable or re-enable a login, remove an account, and export the directory as CSV.

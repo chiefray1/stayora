@@ -365,6 +365,20 @@ export interface SubscriptionValue {
   monthlyTotal: number;
   changePlan: (hotelId: string, planId: PlanId, cycle: BillingCycle) => BillingInvoice | null;
   assignPlan: (hotelId: string, planId: PlanId, cycle: BillingCycle, days?: number) => void;
+  /**
+   * Platform override used by the admin console: set plan, cycle, status and
+   * access expiry for any workspace in one step, without touching code or data.
+   */
+  adminUpdateSubscription: (
+    hotelId: string,
+    patch: {
+      planId?: PlanId;
+      cycle?: BillingCycle;
+      status?: SubscriptionStatus;
+      expiresAt?: string;
+      autoRenew?: boolean;
+    },
+  ) => void;
   cancelSubscription: (hotelId: string) => void;
   resumeSubscription: (hotelId: string) => void;
   renewSubscription: (hotelId: string) => BillingInvoice | null;
@@ -678,6 +692,79 @@ export function SubscriptionProvider({ children }: { children: ReactNode }) {
       });
       updateTenant(hotelId, { plan: planId, status: planId === "free" ? "trial" : "active" });
       notify(hotelId, "Plan assigned", `The platform team moved this workspace to ${planFor(planId, settings).name}.`, "system");
+    },
+    [actor, notify, subscriptionFor, updateTenant],
+  );
+
+  /**
+   * One-shot platform override for the admin console. Keeps the subscription,
+   * the workspace status and the audit trail in sync so an operator can change
+   * a plan, pause access or move the renewal date without editing data.
+   */
+  const adminUpdateSubscription = useCallback(
+    (
+      hotelId: string,
+      patch: {
+        planId?: PlanId;
+        cycle?: BillingCycle;
+        status?: SubscriptionStatus;
+        expiresAt?: string;
+        autoRenew?: boolean;
+      },
+    ) => {
+      const settings = stateRef.current.settings;
+      const now = nowISO();
+      setState((prev) => {
+        const current = prev.subscriptions[hotelId] ?? subscriptionFor(hotelId);
+        const planId = patch.planId ?? current.planId;
+        const cycle = patch.cycle ?? current.cycle;
+        const status = patch.status ?? current.status;
+        const expiresAt = patch.expiresAt ?? current.expiresAt;
+        const next: Subscription = {
+          ...current,
+          planId,
+          cycle,
+          status,
+          expiresAt,
+          nextBillingDate: expiresAt,
+          autoRenew: patch.autoRenew ?? current.autoRenew,
+          cancelledAt: status === "cancelled" ? current.cancelledAt ?? now : undefined,
+          graceEndsAt: new Date(
+            new Date(expiresAt).getTime() + settings.graceDays * 86_400_000,
+          ).toISOString(),
+          updatedAt: now,
+        };
+        return {
+          ...prev,
+          subscriptions: { ...prev.subscriptions, [hotelId]: next },
+          events: pushEvent(prev, {
+            hotelId,
+            type: "plan_assigned",
+            detail: `Platform updated access · ${planFor(planId, settings).name} · ${status.replace("_", " ")} · renews ${new Date(expiresAt).toLocaleDateString("en-GB")}`,
+            actor,
+            source: "platform",
+          }),
+        };
+      });
+
+      const tenantStatus =
+        patch.status === "suspended"
+          ? "suspended"
+          : patch.status === "trial" || patch.status === "free"
+            ? "trial"
+            : patch.status
+              ? "active"
+              : undefined;
+      updateTenant(hotelId, {
+        ...(patch.planId ? { plan: patch.planId } : {}),
+        ...(tenantStatus ? { status: tenantStatus } : {}),
+      });
+      notify(
+        hotelId,
+        "Subscription updated",
+        "The platform team updated your plan and access dates.",
+        "system",
+      );
     },
     [actor, notify, subscriptionFor, updateTenant],
   );
@@ -1170,6 +1257,7 @@ export function SubscriptionProvider({ children }: { children: ReactNode }) {
       monthlyTotal,
       changePlan,
       assignPlan,
+      adminUpdateSubscription,
       cancelSubscription,
       resumeSubscription,
       renewSubscription,
@@ -1202,6 +1290,7 @@ export function SubscriptionProvider({ children }: { children: ReactNode }) {
       monthlyTotal,
       changePlan,
       assignPlan,
+      adminUpdateSubscription,
       cancelSubscription,
       resumeSubscription,
       renewSubscription,

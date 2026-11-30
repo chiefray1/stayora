@@ -1,10 +1,13 @@
 import { useEffect } from "react";
-import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from "react-router-dom";
+import { BrowserRouter, Link, Navigate, Outlet, Route, Routes, useLocation } from "react-router-dom";
+import { PowerOff } from "lucide-react";
 import { AuthProvider, useAuth } from "./lib/auth";
 import { StoreProvider } from "./lib/store";
-import { SubscriptionProvider } from "./lib/subscription";
+import { SubscriptionProvider, useSubscription } from "./lib/subscription";
 import { BookingGate } from "./components/SubscriptionGate";
 import { TenantProvider, useTenant } from "./lib/tenants";
+import { isPlatformAdmin } from "./lib/permissions";
+import { buttonClass } from "./components/ui";
 import AppShell from "./components/AppShell";
 import Landing from "./pages/Landing";
 import Auth from "./pages/Auth";
@@ -67,6 +70,53 @@ function Protected() {
   return <Outlet />;
 }
 
+/**
+ * A workspace deactivated from the admin console is signed out of its modules,
+ * but the platform operator can still get in to reactivate it and the hotel can
+ * still reach the billing page.
+ */
+function WorkspaceAccessGate() {
+  const { user, signOut } = useAuth();
+  const { subscription } = useSubscription();
+  const { currentTenant } = useTenant();
+  const { pathname } = useLocation();
+
+  const blocked =
+    Boolean(user) &&
+    !isPlatformAdmin(user?.email) &&
+    subscription.status === "suspended" &&
+    pathname !== "/subscription";
+
+  if (!blocked || !user) return <Outlet />;
+
+  return (
+    <div className="flex min-h-screen items-center justify-center bg-background px-4 py-10">
+      <div className="surface-card w-full max-w-md p-6 text-center sm:p-8">
+        <span className="mx-auto flex size-12 items-center justify-center rounded-full bg-rose-50 text-rose-600">
+          <PowerOff className="size-6" />
+        </span>
+        <h1 className="mt-4 font-display text-2xl text-foreground">Workspace deactivated</h1>
+        <p className="mt-2 text-sm text-muted-foreground">
+          {currentTenant.name} is paused. Every room, booking, guest and billing record is safe — access
+          returns as soon as the workspace is activated again.
+        </p>
+        <p className="mt-3 rounded-lg border border-border bg-muted/30 px-3 py-2 text-[11px] text-muted-foreground">
+          Signed in as {user.email}. Contact the Stayora platform team to restore access, or review your
+          invoices in billing.
+        </p>
+        <div className="mt-5 flex flex-col gap-2 sm:flex-row sm:justify-center">
+          <Link to="/subscription" className={buttonClass("primary", "md")}>
+            Billing &amp; subscription
+          </Link>
+          <button type="button" onClick={signOut} className={buttonClass("outline", "md")}>
+            Sign out
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function WorkspaceRoutes() {
   const { currentTenant } = useTenant();
   return (
@@ -84,46 +134,48 @@ function WorkspaceRoutes() {
           <Route path="/refund" element={<Policies />} />
 
           <Route element={<Protected />}>
-            <Route element={<AppShell />}>
-              <Route path="/dashboard" element={<Dashboard />} />
-              <Route path="/reservations" element={<Reservations />} />
-              <Route path="/booking-desk" element={<BookingDesk />} />
-              <Route path="/rooms" element={<Rooms />} />
-              <Route path="/guests" element={<Guests />} />
-              <Route path="/housekeeping" element={<Housekeeping />} />
-              <Route path="/maintenance" element={<Maintenance />} />
-              <Route path="/kitchen" element={<Kitchen />} />
-              <Route path="/laundry" element={<Laundry />} />
-              <Route path="/spa" element={<Spa />} />
-              <Route path="/events" element={<Events />} />
-              <Route path="/crm" element={<Crm />} />
-              <Route path="/loyalty" element={<Loyalty />} />
-              <Route path="/reports" element={<Reports />} />
-              <Route path="/channels" element={<Channels />} />
-              <Route path="/payments" element={<Payments />} />
-              <Route path="/accounting" element={<Accounting />} />
-              <Route path="/billing" element={<Billing />} />
-              <Route path="/pos" element={<Pos />} />
-              <Route path="/inventory" element={<Inventory />} />
-              <Route path="/procurement" element={<Procurement />} />
-              <Route path="/hr" element={<Hr />} />
-              <Route path="/attendance" element={<Attendance />} />
-              <Route path="/payroll" element={<Payroll />} />
-              <Route path="/transport" element={<Transport />} />
-              <Route path="/whatsapp" element={<Whatsapp />} />
-              <Route path="/documents" element={<Documents />} />
-              <Route path="/integrations" element={<Integrations />} />
-              <Route path="/security" element={<Security />} />
-              <Route path="/ai" element={<Ai />} />
-              <Route path="/properties" element={<Properties />} />
-              <Route path="/subscription" element={<Subscription />} />
-              <Route path="/tenants" element={<Tenants />} />
-              <Route path="/admin" element={<Admin />} />
-              <Route path="/platform" element={<PlatformSubscriptions />} />
-              <Route path="/roles" element={<Roles />} />
-              <Route path="/team" element={<Team />} />
-              <Route path="/profile" element={<Profile />} />
-              <Route path="/settings" element={<Settings />} />
+            <Route element={<WorkspaceAccessGate />}>
+              <Route element={<AppShell />}>
+                <Route path="/dashboard" element={<Dashboard />} />
+                <Route path="/reservations" element={<Reservations />} />
+                <Route path="/booking-desk" element={<BookingDesk />} />
+                <Route path="/rooms" element={<Rooms />} />
+                <Route path="/guests" element={<Guests />} />
+                <Route path="/housekeeping" element={<Housekeeping />} />
+                <Route path="/maintenance" element={<Maintenance />} />
+                <Route path="/kitchen" element={<Kitchen />} />
+                <Route path="/laundry" element={<Laundry />} />
+                <Route path="/spa" element={<Spa />} />
+                <Route path="/events" element={<Events />} />
+                <Route path="/crm" element={<Crm />} />
+                <Route path="/loyalty" element={<Loyalty />} />
+                <Route path="/reports" element={<Reports />} />
+                <Route path="/channels" element={<Channels />} />
+                <Route path="/payments" element={<Payments />} />
+                <Route path="/accounting" element={<Accounting />} />
+                <Route path="/billing" element={<Billing />} />
+                <Route path="/pos" element={<Pos />} />
+                <Route path="/inventory" element={<Inventory />} />
+                <Route path="/procurement" element={<Procurement />} />
+                <Route path="/hr" element={<Hr />} />
+                <Route path="/attendance" element={<Attendance />} />
+                <Route path="/payroll" element={<Payroll />} />
+                <Route path="/transport" element={<Transport />} />
+                <Route path="/whatsapp" element={<Whatsapp />} />
+                <Route path="/documents" element={<Documents />} />
+                <Route path="/integrations" element={<Integrations />} />
+                <Route path="/security" element={<Security />} />
+                <Route path="/ai" element={<Ai />} />
+                <Route path="/properties" element={<Properties />} />
+                <Route path="/subscription" element={<Subscription />} />
+                <Route path="/tenants" element={<Tenants />} />
+                <Route path="/admin" element={<Admin />} />
+                <Route path="/platform" element={<PlatformSubscriptions />} />
+                <Route path="/roles" element={<Roles />} />
+                <Route path="/team" element={<Team />} />
+                <Route path="/profile" element={<Profile />} />
+                <Route path="/settings" element={<Settings />} />
+              </Route>
             </Route>
           </Route>
 

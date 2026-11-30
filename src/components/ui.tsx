@@ -214,6 +214,8 @@ const statusTones: Record<string, string> = {
   paused: "bg-amber-50 text-amber-700 border-amber-200",
   suspended: "bg-rose-50 text-rose-700 border-rose-200",
   trial: "bg-violet-50 text-violet-700 border-violet-200",
+  free: "bg-slate-100 text-slate-600 border-slate-200",
+  past_due: "bg-amber-50 text-amber-700 border-amber-200",
   renovation: "bg-orange-50 text-orange-700 border-orange-200",
 };
 

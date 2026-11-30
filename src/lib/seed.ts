@@ -157,6 +157,8 @@ export const statusLabel: Record<string, string> = {
   paused: "Paused",
   suspended: "Suspended",
   trial: "Trial",
+  free: "Free",
+  past_due: "Past due",
   renovation: "Renovation",
   present: "Present",
   late: "Late",

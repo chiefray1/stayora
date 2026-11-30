@@ -8,6 +8,7 @@ import {
   Ban,
   BedDouble,
   Building2,
+  CalendarClock,
   CheckCircle2,
   Download,
   FileText,
@@ -16,8 +17,12 @@ import {
   MapPin,
   Pencil,
   Plus,
+  Power,
+  PowerOff,
+  RefreshCw,
   Search,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   TrendingUp,
@@ -45,7 +50,7 @@ import {
 } from "../lib/tenants";
 import { useSubscription } from "../lib/subscription";
 import { useStore } from "../lib/store";
-import { PLAN_ORDER, formatLimit, planFor, usd } from "../lib/plans";
+import { PLAN_ORDER, formatLimit, planFor, usd, type BillingCycle, type SubscriptionStatus } from "../lib/plans";
 import { purgeWorkspaceStorage, readWorkspaceUsage, type WorkspaceUsage } from "../lib/admin";
 import { downloadCsv, shortDate, timeAgo } from "../lib/format";
 import {
@@ -63,7 +68,7 @@ import {
   cn,
 } from "../components/ui";
 
-type Tab = "overview" | "workspaces" | "users" | "activity";
+type Tab = "overview" | "workspaces" | "subscriptions" | "users" | "activity";
 
 interface WorkspaceForm {
   name: string;
@@ -89,6 +94,14 @@ interface NewUserForm {
   role: string;
 }
 
+interface SubscriptionForm {
+  planId: TenantPlan;
+  cycle: BillingCycle;
+  status: SubscriptionStatus;
+  expiresAt: string;
+  autoRenew: boolean;
+}
+
 const blankWorkspace: NewWorkspaceForm = {
   name: "",
   ownerName: "",
@@ -104,6 +117,15 @@ const blankWorkspace: NewWorkspaceForm = {
 
 const currencies: Tenant["currency"][] = ["NGN", "USD", "GBP", "EUR", "KES", "GHS"];
 const fallbackRoles = ["Administrator", "Manager", "Front desk", "Housekeeping", "Accounting", "Restaurant & bar", "Spa & leisure"];
+const subscriptionStatuses: { value: SubscriptionStatus; label: string }[] = [
+  { value: "free", label: "Free plan" },
+  { value: "trial", label: "Trial" },
+  { value: "active", label: "Active (paid)" },
+  { value: "past_due", label: "Past due" },
+  { value: "cancelled", label: "Cancelled (access until end date)" },
+  { value: "expired", label: "Expired" },
+  { value: "suspended", label: "Suspended / deactivated" },
+];
 
 export default function Admin() {
   const { tenants, currentTenant, createTenant, updateTenant, removeTenant, switchTenant } = useTenant();
@@ -113,6 +135,7 @@ export default function Admin() {
     state,
     settings,
     assignPlan,
+    adminUpdateSubscription,
     suspendSubscription,
     reactivateSubscription,
     subscriptionFor,
@@ -144,7 +167,6 @@ export default function Admin() {
     country: "Nigeria",
     currency: "NGN",
   });
-  const [managePlan, setManagePlan] = useState<TenantPlan>("free");
 
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState("");
@@ -166,6 +188,16 @@ export default function Admin() {
 
   const [roleTarget, setRoleTarget] = useState<{ tenant: Tenant; account: AccountSummary } | null>(null);
   const [roleValue, setRoleValue] = useState("");
+
+  const [subTargetId, setSubTargetId] = useState<string | null>(null);
+  const [subForm, setSubForm] = useState<SubscriptionForm>({
+    planId: "free",
+    cycle: "monthly",
+    status: "free",
+    expiresAt: "",
+    autoRenew: false,
+  });
+  const [deactivateTargetId, setDeactivateTargetId] = useState<string | null>(null);
 
   const roleNames = useMemo(() => {
     const names = db.roles.map((role) => role.name).filter((name) => name !== "Superadmin");
@@ -213,7 +245,42 @@ export default function Admin() {
   const newThisMonth = tenants.filter(
     (tenant) => tenant.createdAt.slice(0, 7) === new Date().toISOString().slice(0, 7),
   ).length;
-  const suspendedCount = tenants.filter((tenant) => tenant.status === "suspended").length;
+  const subscriptionRows = useMemo(
+    () =>
+      tenants.map((tenant) => ({
+        tenant,
+        sub: state.subscriptions[tenant.id] ?? subscriptionFor(tenant.id),
+      })),
+    [tenants, state.subscriptions, subscriptionFor],
+  );
+
+  const suspendedCount = subscriptionRows.filter(
+    ({ tenant, sub }) => tenant.status === "suspended" || sub.status === "suspended",
+  ).length;
+
+  const activeSubs = subscriptionRows.filter(({ sub }) => sub.status === "active").length;
+  const trialSubs = subscriptionRows.filter(
+    ({ sub }) => sub.status === "trial" || sub.status === "free",
+  ).length;
+
+  const filteredSubscriptions = useMemo(
+    () =>
+      subscriptionRows.filter(({ tenant, sub }) => {
+        if (statusFilter !== "all" && sub.status !== statusFilter && tenant.status !== statusFilter) {
+          return false;
+        }
+        if (query.trim()) {
+          const q = query.toLowerCase();
+          return (
+            tenant.name.toLowerCase().includes(q) ||
+            tenant.ownerEmail.toLowerCase().includes(q) ||
+            tenant.city.toLowerCase().includes(q)
+          );
+        }
+        return true;
+      }),
+    [subscriptionRows, statusFilter, query],
+  );
 
   const filteredWorkspaces = useMemo(
     () =>
@@ -313,6 +380,11 @@ export default function Admin() {
   const currentPlanOf = (tenantId: string) =>
     state.subscriptions[tenantId]?.planId ?? subscriptionFor(tenantId).planId;
 
+  const attentionWorkspaces = tenants.filter((tenant) => {
+    const sub = state.subscriptions[tenant.id] ?? subscriptionFor(tenant.id);
+    return tenant.status === "suspended" || sub.status === "past_due" || sub.status === "expired";
+  });
+
   const resetFeedback = () => {
     setNotice("");
     setError("");
@@ -391,7 +463,6 @@ export default function Admin() {
       country: tenant.country,
       currency: tenant.currency,
     });
-    setManagePlan(currentPlanOf(tenant.id));
   };
 
   const saveWorkspace = () => {
@@ -412,25 +483,86 @@ export default function Admin() {
       country: manageForm.country.trim(),
       currency: manageForm.currency,
     });
-    if (managePlan !== currentPlanOf(tenant.id)) {
-      assignPlan(tenant.id, managePlan, "monthly", 30);
-    }
     setVersion((value) => value + 1);
     setManageId(null);
     setNotice(`Workspace “${name}” updated.`);
   };
 
-  const toggleSuspend = (tenant: Tenant) => {
+  const subscriptionOf = (tenantId: string) =>
+    state.subscriptions[tenantId] ?? subscriptionFor(tenantId);
+
+  const isDeactivated = (tenant: Tenant) => {
+    const sub = subscriptionOf(tenant.id);
+    return tenant.status === "suspended" || sub.status === "suspended";
+  };
+
+  const openSubscription = (tenant: Tenant) => {
     resetFeedback();
-    const sub = state.subscriptions[tenant.id] ?? subscriptionFor(tenant.id);
-    if (sub.status === "suspended" || tenant.status === "suspended") {
-      reactivateSubscription(tenant.id);
-      setNotice(`“${tenant.name}” is active again.`);
-    } else {
-      suspendSubscription(tenant.id, "Suspended from the admin console");
-      setNotice(`“${tenant.name}” was suspended. Its data is preserved.`);
+    setManageId(null);
+    const sub = subscriptionOf(tenant.id);
+    setSubTargetId(tenant.id);
+    setSubForm({
+      planId: sub.planId,
+      cycle: sub.cycle,
+      status: sub.status,
+      expiresAt: sub.expiresAt.slice(0, 10),
+      autoRenew: sub.autoRenew,
+    });
+  };
+
+  const openDeactivate = (tenant: Tenant) => {
+    resetFeedback();
+    setManageId(null);
+    setDeactivateTargetId(tenant.id);
+  };
+
+  const extendSubForm = (days: number) => {
+    setSubForm((form) => {
+      const base = form.expiresAt ? new Date(`${form.expiresAt}T23:59:59`) : new Date();
+      const from = Math.max(base.getTime(), Date.now());
+      return {
+        ...form,
+        expiresAt: new Date(from + days * 86_400_000).toISOString().slice(0, 10),
+      };
+    });
+  };
+
+  const saveSubscription = () => {
+    resetFeedback();
+    const tenant = tenants.find((entry) => entry.id === subTargetId);
+    if (!tenant) return;
+    if (!subForm.expiresAt) {
+      setError("Choose the date access should end.");
+      return;
     }
+    const expiresAt = new Date(`${subForm.expiresAt}T23:59:59`).toISOString();
+    adminUpdateSubscription(tenant.id, {
+      planId: subForm.planId,
+      cycle: subForm.cycle,
+      status: subForm.status,
+      expiresAt,
+      autoRenew: subForm.autoRenew,
+    });
     setVersion((value) => value + 1);
+    setSubTargetId(null);
+    setNotice(
+      `“${tenant.name}” is now on ${planFor(subForm.planId, settings).name} · ${subForm.status.replace("_", " ")} · access ends ${shortDate(expiresAt)}.`,
+    );
+  };
+
+  const deactivateWorkspace = (tenant: Tenant) => {
+    resetFeedback();
+    suspendSubscription(tenant.id, "Deactivated from the admin console");
+    setDeactivateTargetId(null);
+    setVersion((value) => value + 1);
+    setNotice(`“${tenant.name}” was deactivated. Its data is preserved and it can be reactivated any time.`);
+  };
+
+  const activateWorkspace = (tenant: Tenant) => {
+    resetFeedback();
+    reactivateSubscription(tenant.id);
+    setVersion((value) => value + 1);
+    setNotice(`“${tenant.name}” is active again.`);
   };
 
   const openWorkspace = (tenant: Tenant) => {
@@ -618,6 +750,24 @@ export default function Admin() {
     ]);
   };
 
+  const exportSubscriptions = () => {
+    downloadCsv("stayora-subscriptions.csv", [
+      ["Workspace", "Plan", "Billing", "Status", "Access ends", "Auto-renew", "Monthly (USD)"],
+      ...subscriptionRows.map(({ tenant, sub }) => {
+        const plan = planFor(sub.planId, settings);
+        return [
+          tenant.name,
+          plan.name,
+          sub.cycle,
+          sub.status,
+          sub.expiresAt.slice(0, 10),
+          sub.autoRenew ? "yes" : "no",
+          String(sub.cycle === "yearly" ? Math.round(plan.yearly / 12) : plan.monthly),
+        ];
+      }),
+    ]);
+  };
+
   const exportUsers = () => {
     downloadCsv("stayora-users.csv", [
       ["Name", "Email", "Workspace", "Role", "Status", "Created"],
@@ -665,10 +815,11 @@ export default function Admin() {
 
       <Tabs
         value={tab}
-        onChange={(next) => { setTab(next); resetFeedback(); }}
+        onChange={(next) => { setTab(next); setQuery(""); resetFeedback(); }}
         tabs={[
           { id: "overview", label: "Overview" },
           { id: "workspaces", label: `Workspaces (${tenants.length})` },
+          { id: "subscriptions", label: "Subscriptions" },
           { id: "users", label: `Users (${totalUsers})` },
           { id: "activity", label: "Activity" },
         ]}
@@ -733,32 +884,36 @@ export default function Admin() {
               </div>
             </SectionCard>
 
-            <SectionCard title="Needs attention" subtitle="Suspended or past-due workspaces" bodyClassName="p-0">
+            <SectionCard title="Needs attention" subtitle="Deactivated, past-due or expired workspaces" bodyClassName="p-0">
               <ul className="divide-y divide-border">
-                {tenants
-                  .filter((tenant) => {
-                    const sub = state.subscriptions[tenant.id] ?? subscriptionFor(tenant.id);
-                    return tenant.status === "suspended" || sub.status === "past_due" || sub.status === "expired";
-                  })
-                  .slice(0, 6)
-                  .map((tenant) => (
-                    <li key={tenant.id} className="px-4 py-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <p className="truncate text-xs font-semibold">{tenant.name}</p>
-                        <StatusPill status={tenant.status} />
-                      </div>
-                      <p className="mt-0.5 text-[10px] text-muted-foreground">
-                        {planFor(currentPlanOf(tenant.id), settings).name} · {tenant.city}
-                      </p>
-                      <div className="mt-1.5 flex gap-1.5">
-                        <Button size="sm" variant="outline" onClick={() => openManage(tenant)}>Manage</Button>
-                        <Button size="sm" variant="ghost" onClick={() => toggleSuspend(tenant)}>
-                          {tenant.status === "suspended" ? "Reactivate" : "Suspend"}
-                        </Button>
-                      </div>
-                    </li>
-                  ))}
-                {suspendedCount === 0 && (
+                {attentionWorkspaces.slice(0, 6).map((tenant) => (
+                  <li key={tenant.id} className="px-4 py-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="truncate text-xs font-semibold">{tenant.name}</p>
+                      <StatusPill status={isDeactivated(tenant) ? "suspended" : subscriptionOf(tenant.id).status} />
+                    </div>
+                    <p className="mt-0.5 text-[10px] text-muted-foreground">
+                      {planFor(currentPlanOf(tenant.id), settings).name} · {tenant.city}
+                    </p>
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      <Button size="sm" variant="outline" onClick={() => openSubscription(tenant)}>
+                        <SlidersHorizontal className="size-3.5" /> Adjust
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() =>
+                          isDeactivated(tenant)
+                            ? activateWorkspace(tenant)
+                            : openDeactivate(tenant)
+                        }
+                      >
+                        {isDeactivated(tenant) ? "Activate" : "Deactivate"}
+                      </Button>
+                    </div>
+                  </li>
+                ))}
+                {attentionWorkspaces.length === 0 && (
                   <li className="px-4 py-8 text-center text-xs text-muted-foreground">Every workspace is healthy.</li>
                 )}
               </ul>
@@ -800,6 +955,13 @@ export default function Admin() {
                   className="flex items-center gap-2 rounded-lg border border-border px-3 py-2.5 text-left text-xs font-semibold transition hover:bg-muted"
                 >
                   <UserPlus className="size-4 text-gold" /> Add user
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { resetFeedback(); setTab("subscriptions"); }}
+                  className="flex items-center gap-2 rounded-lg border border-border px-3 py-2.5 text-left text-xs font-semibold transition hover:bg-muted"
+                >
+                  <SlidersHorizontal className="size-4 text-gold" /> Adjust subscriptions
                 </button>
                 <Link
                   to="/tenants"
@@ -846,7 +1008,7 @@ export default function Admin() {
                 ))}
               </Select>
               <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="w-full sm:w-32">
-                {["all", "active", "trial", "suspended", "free", "past_due", "expired"].map((status) => (
+                {["all", "active", "trial", "free", "past_due", "suspended", "cancelled", "expired"].map((status) => (
                   <option key={status} value={status}>{status === "all" ? "All statuses" : status.replace("_", " ")}</option>
                 ))}
               </Select>
@@ -890,34 +1052,41 @@ export default function Admin() {
                       <td className="text-xs tabular-nums">{users}</td>
                       <td className="text-xs tabular-nums">{usage?.rooms ?? totalRooms(tenant)}</td>
                       <td>
-                        <Select
-                          value={sub.planId}
-                          onChange={(event) => {
-                            resetFeedback();
-                            const nextPlan = event.target.value as TenantPlan;
-                            assignPlan(tenant.id, nextPlan, sub.cycle, 30);
-                            setVersion((value) => value + 1);
-                            setNotice(`“${tenant.name}” moved to ${planFor(nextPlan, settings).name}.`);
-                          }}
-                          className="h-7 w-28 py-0.5 text-[11px]"
-                        >
-                          {PLAN_ORDER.map((planId) => (
-                            <option key={planId} value={planId}>{planFor(planId, settings).name.replace("Stayora ", "")}</option>
-                          ))}
-                        </Select>
+                        <p className="text-xs font-medium">{planFor(sub.planId, settings).name.replace("Stayora ", "")}</p>
+                        <p className="text-[10px] text-muted-foreground">{sub.cycle} · {sub.status.replace("_", " ")}</p>
                       </td>
-                      <td><StatusPill status={tenant.status} /></td>
+                      <td><StatusPill status={isDeactivated(tenant) ? "suspended" : sub.status} /></td>
                       <td className="text-xs text-muted-foreground">{shortDate(tenant.createdAt)}</td>
                       <td>
                         <div className="flex flex-wrap justify-end gap-1">
                           <Button size="sm" variant="outline" onClick={() => openManage(tenant)}>
                             <Pencil className="size-3.5" /> Manage
                           </Button>
+                          <Button size="sm" variant="outline" onClick={() => openSubscription(tenant)}>
+                            <SlidersHorizontal className="size-3.5" /> Subscription
+                          </Button>
                           <Button size="sm" variant="ghost" onClick={() => openWorkspace(tenant)}>
                             <ArrowUpRight className="size-3.5" /> Open
                           </Button>
-                          <Button size="sm" variant="ghost" onClick={() => toggleSuspend(tenant)}>
-                            {tenant.status === "suspended" ? "Activate" : "Suspend"}
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className={isDeactivated(tenant) ? undefined : "text-rose-600 hover:text-rose-700"}
+                            onClick={() =>
+                              isDeactivated(tenant)
+                                ? activateWorkspace(tenant)
+                                : openDeactivate(tenant)
+                            }
+                          >
+                            {isDeactivated(tenant) ? (
+                              <>
+                                <Power className="size-3.5" /> Activate
+                              </>
+                            ) : (
+                              <>
+                                <PowerOff className="size-3.5" /> Deactivate
+                              </>
+                            )}
                           </Button>
                         </div>
                       </td>
@@ -944,7 +1113,7 @@ export default function Admin() {
                       <p className="truncate text-sm font-semibold">{tenant.name}</p>
                       <p className="truncate text-[10px] text-muted-foreground">{tenant.ownerName} · {tenant.ownerEmail}</p>
                     </div>
-                    <StatusPill status={tenant.status} />
+                    <StatusPill status={isDeactivated(tenant) ? "suspended" : sub.status} />
                   </div>
                   <div className="mt-2 grid grid-cols-3 gap-2 text-[10px]">
                     <div>
@@ -967,11 +1136,23 @@ export default function Admin() {
                     <Button size="sm" variant="outline" onClick={() => openManage(tenant)}>
                       <Pencil className="size-3.5" /> Manage
                     </Button>
+                    <Button size="sm" variant="outline" onClick={() => openSubscription(tenant)}>
+                      <SlidersHorizontal className="size-3.5" /> Subscription
+                    </Button>
                     <Button size="sm" variant="ghost" onClick={() => openWorkspace(tenant)}>
                       <ArrowUpRight className="size-3.5" /> Open
                     </Button>
-                    <Button size="sm" variant="ghost" onClick={() => toggleSuspend(tenant)}>
-                      {tenant.status === "suspended" ? "Activate" : "Suspend"}
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className={isDeactivated(tenant) ? undefined : "text-rose-600 hover:text-rose-700"}
+                      onClick={() =>
+                        isDeactivated(tenant)
+                          ? activateWorkspace(tenant)
+                          : openDeactivate(tenant)
+                      }
+                    >
+                      {isDeactivated(tenant) ? "Activate" : "Deactivate"}
                     </Button>
                   </div>
                 </li>
@@ -982,6 +1163,179 @@ export default function Admin() {
             )}
           </ul>
         </SectionCard>
+      )}
+
+      {tab === "subscriptions" && (
+        <div className="mt-4 space-y-4">
+          <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
+            <StatCard
+              label="Active subscriptions"
+              value={String(activeSubs)}
+              hint="Paying workspaces"
+              icon={CheckCircle2}
+              tone="green"
+            />
+            <StatCard
+              label="Free or trial"
+              value={String(trialSubs)}
+              hint="No charge yet"
+              icon={Sparkles}
+            />
+            <StatCard
+              label="Deactivated"
+              value={String(suspendedCount)}
+              hint="Access paused, data kept"
+              icon={PowerOff}
+            />
+            <StatCard label="MRR" value={usd(mrr)} hint="Recurring revenue" icon={TrendingUp} tone="noir" up />
+          </div>
+
+          <SectionCard
+            title="Subscriptions"
+            subtitle="Change a plan, adjust the access date or pause a hotel — no code needed."
+            bodyClassName="p-0"
+            action={
+              <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+                <div className="relative min-w-0 flex-1 sm:flex-none">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder="Search workspaces…"
+                    className="w-full pl-8 sm:w-48"
+                  />
+                </div>
+                <Select
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value)}
+                  className="w-full sm:w-40"
+                >
+                  <option value="all">All statuses</option>
+                  {subscriptionStatuses.map((status) => (
+                    <option key={status.value} value={status.value}>{status.label}</option>
+                  ))}
+                </Select>
+                <Button variant="outline" size="sm" onClick={exportSubscriptions} className="w-full sm:w-auto">
+                  <Download className="size-4" /> Export
+                </Button>
+              </div>
+            }
+          >
+            <div className="hidden overflow-x-auto md:block">
+              <table className="table-base min-w-[900px]">
+                <thead>
+                  <tr>
+                    <th>Workspace</th>
+                    <th>Plan</th>
+                    <th>Billing</th>
+                    <th>Status</th>
+                    <th>Access ends</th>
+                    <th>Monthly</th>
+                    <th className="text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredSubscriptions.map(({ tenant, sub }) => {
+                    const plan = planFor(sub.planId, settings);
+                    const monthly = sub.cycle === "yearly" ? plan.yearly / 12 : plan.monthly;
+                    return (
+                      <tr key={tenant.id} className={tenant.id === currentTenant.id ? "bg-accent/30" : undefined}>
+                        <td>
+                          <p className="text-xs font-semibold">{tenant.name}</p>
+                          <p className="text-[10px] text-muted-foreground">{tenant.ownerEmail}</p>
+                        </td>
+                        <td className="text-xs">{plan.name.replace("Stayora ", "")}</td>
+                        <td className="text-xs capitalize">
+                          {sub.cycle} · auto-renew {sub.autoRenew ? "on" : "off"}
+                        </td>
+                        <td><StatusPill status={sub.status} /></td>
+                        <td className="text-xs text-muted-foreground">{shortDate(sub.expiresAt)}</td>
+                        <td className="text-xs tabular-nums">{plan.monthly === 0 ? "—" : usd(monthly)}</td>
+                        <td>
+                          <div className="flex flex-wrap justify-end gap-1">
+                            <Button size="sm" variant="outline" onClick={() => openSubscription(tenant)}>
+                              <SlidersHorizontal className="size-3.5" /> Adjust
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className={isDeactivated(tenant) ? undefined : "text-rose-600 hover:text-rose-700"}
+                              onClick={() =>
+                                isDeactivated(tenant)
+                                  ? activateWorkspace(tenant)
+                                  : openDeactivate(tenant)
+                              }
+                            >
+                              {isDeactivated(tenant) ? "Activate" : "Deactivate"}
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {filteredSubscriptions.length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="py-10 text-center text-sm text-muted-foreground">
+                        No subscriptions match these filters.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            <ul className="divide-y divide-border md:hidden">
+              {filteredSubscriptions.map(({ tenant, sub }) => {
+                const plan = planFor(sub.planId, settings);
+                return (
+                  <li key={tenant.id} className="px-3.5 py-3">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-semibold">{tenant.name}</p>
+                        <p className="truncate text-[10px] text-muted-foreground">
+                          {plan.name.replace("Stayora ", "")} · {sub.cycle}
+                        </p>
+                      </div>
+                      <StatusPill status={sub.status} />
+                    </div>
+                    <div className="mt-2 grid grid-cols-2 gap-2 text-[10px]">
+                      <div>
+                        <p className="uppercase tracking-wide text-muted-foreground">Access ends</p>
+                        <p className="mt-0.5 font-semibold">{shortDate(sub.expiresAt)}</p>
+                      </div>
+                      <div>
+                        <p className="uppercase tracking-wide text-muted-foreground">Auto-renew</p>
+                        <p className="mt-0.5 font-semibold">{sub.autoRenew ? "On" : "Off"}</p>
+                      </div>
+                    </div>
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      <Button size="sm" variant="outline" onClick={() => openSubscription(tenant)}>
+                        <SlidersHorizontal className="size-3.5" /> Adjust
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className={isDeactivated(tenant) ? undefined : "text-rose-600 hover:text-rose-700"}
+                        onClick={() =>
+                          isDeactivated(tenant)
+                            ? activateWorkspace(tenant)
+                            : openDeactivate(tenant)
+                        }
+                      >
+                        {isDeactivated(tenant) ? "Activate" : "Deactivate"}
+                      </Button>
+                    </div>
+                  </li>
+                );
+              })}
+              {filteredSubscriptions.length === 0 && (
+                <li className="px-4 py-10 text-center text-sm text-muted-foreground">
+                  No subscriptions match these filters.
+                </li>
+              )}
+            </ul>
+          </SectionCard>
+        </div>
       )}
 
       {tab === "users" && (
@@ -1317,13 +1671,6 @@ export default function Admin() {
                     {currencies.map((currency) => <option key={currency} value={currency}>{currency}</option>)}
                   </Select>
                 </Field>
-                <Field label="Plan" hint="Changing the plan updates entitlements immediately.">
-                  <Select value={managePlan} onChange={(e) => setManagePlan(e.target.value as TenantPlan)}>
-                    {PLAN_ORDER.map((planId) => (
-                      <option key={planId} value={planId}>{planFor(planId, settings).name.replace("Stayora ", "")}</option>
-                    ))}
-                  </Select>
-                </Field>
                 <Field label="Owner email" hint="Login email — contact support to change it.">
                   <Input value={tenant.ownerEmail} readOnly className="bg-muted/40" />
                 </Field>
@@ -1352,8 +1699,17 @@ export default function Admin() {
                   {shortDate(sub.nextBillingDate)} · {sub.cycle}
                 </p>
                 <div className="mt-2 flex flex-wrap gap-1.5">
-                  <Button size="sm" variant="outline" onClick={() => toggleSuspend(tenant)}>
-                    {tenant.status === "suspended" ? "Reactivate workspace" : "Suspend workspace"}
+                  <Button size="sm" variant="outline" onClick={() => openSubscription(tenant)}>
+                    <SlidersHorizontal className="size-3.5" /> Adjust subscription
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() =>
+                      isDeactivated(tenant) ? activateWorkspace(tenant) : openDeactivate(tenant)
+                    }
+                  >
+                    {isDeactivated(tenant) ? "Activate workspace" : "Deactivate workspace"}
                   </Button>
                   <Link to="/platform" className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-gold hover:underline">
                     Billing control <ArrowUpRight className="size-3.5" />
@@ -1386,6 +1742,156 @@ export default function Admin() {
                   <p className="mt-1 text-[10px] text-rose-700/80">Switch to another workspace before deleting this one.</p>
                 )}
               </div>
+            </div>
+          );
+        })()}
+      </Modal>
+
+      {/* -------------------------------------------------- subscription modal */}
+
+      <Modal
+        open={!!subTargetId}
+        onClose={() => setSubTargetId(null)}
+        title="Adjust subscription"
+        description={subTargetId ? tenants.find((tenant) => tenant.id === subTargetId)?.name : undefined}
+        width="lg"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setSubTargetId(null)}>Cancel</Button>
+            <Button onClick={saveSubscription}>
+              <CheckCircle2 className="size-4" /> Save subscription
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Plan">
+              <Select
+                value={subForm.planId}
+                onChange={(e) => setSubForm({ ...subForm, planId: e.target.value as TenantPlan })}
+              >
+                {PLAN_ORDER.map((planId) => {
+                  const plan = planFor(planId, settings);
+                  return (
+                    <option key={planId} value={planId}>
+                      {plan.name.replace("Stayora ", "")} · {plan.monthly === 0 ? "Free" : `${usd(plan.monthly)}/mo`}
+                    </option>
+                  );
+                })}
+              </Select>
+            </Field>
+            <Field label="Billing cycle">
+              <Select
+                value={subForm.cycle}
+                onChange={(e) => setSubForm({ ...subForm, cycle: e.target.value as BillingCycle })}
+              >
+                <option value="monthly">Monthly</option>
+                <option value="yearly">Yearly</option>
+              </Select>
+            </Field>
+            <Field label="Status" hint="Suspended or expired pauses the whole workspace.">
+              <Select
+                value={subForm.status}
+                onChange={(e) => setSubForm({ ...subForm, status: e.target.value as SubscriptionStatus })}
+              >
+                {subscriptionStatuses.map((status) => (
+                  <option key={status.value} value={status.value}>{status.label}</option>
+                ))}
+              </Select>
+            </Field>
+            <Field label="Access ends" hint="Last day the workspace can be used.">
+              <Input
+                type="date"
+                value={subForm.expiresAt}
+                onChange={(e) => setSubForm({ ...subForm, expiresAt: e.target.value })}
+              />
+            </Field>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            <Button size="sm" variant="outline" onClick={() => extendSubForm(30)}>
+              <CalendarClock className="size-3.5" /> Extend 30 days
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => extendSubForm(90)}>
+              <CalendarClock className="size-3.5" /> Extend 90 days
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => extendSubForm(365)}>
+              <RefreshCw className="size-3.5" /> Add 1 year
+            </Button>
+          </div>
+
+          <label className="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2.5 text-xs">
+            <span>
+              <span className="font-semibold">Auto-renew</span>
+              <span className="block text-[10px] text-muted-foreground">
+                Keep the subscription rolling when the access date passes.
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              checked={subForm.autoRenew}
+              onChange={(e) => setSubForm({ ...subForm, autoRenew: e.target.checked })}
+              className="size-4"
+            />
+          </label>
+
+          {error && (
+            <p className="rounded-md border border-destructive/20 bg-rose-50 px-3 py-2 text-xs font-medium text-destructive">{error}</p>
+          )}
+
+          <div className="rounded-lg border border-primary/20 bg-accent px-3 py-2 text-[11px] text-accent-foreground">
+            Saving updates the plan, billing cycle, status and access date for this workspace. The
+            hotel sees the change on its Subscription &amp; billing page.
+          </div>
+        </div>
+      </Modal>
+
+      {/* -------------------------------------------------- deactivate modal */}
+
+      <Modal
+        open={!!deactivateTargetId}
+        onClose={() => setDeactivateTargetId(null)}
+        title="Deactivate workspace"
+        description="Pause access without losing any data."
+        width="md"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setDeactivateTargetId(null)}>Cancel</Button>
+            <Button
+              variant="danger"
+              onClick={() => {
+                const tenant = tenants.find((entry) => entry.id === deactivateTargetId);
+                if (tenant) deactivateWorkspace(tenant);
+              }}
+            >
+              <PowerOff className="size-4" /> Deactivate workspace
+            </Button>
+          </>
+        }
+      >
+        {(() => {
+          const tenant = tenants.find((entry) => entry.id === deactivateTargetId);
+          if (!tenant) return null;
+          return (
+            <div className="space-y-3 text-xs">
+              <div className="rounded-lg border border-border bg-muted/20 px-3 py-2.5">
+                <p className="font-semibold">{tenant.name}</p>
+                <p className="mt-0.5 text-muted-foreground">
+                  {tenant.ownerName} · {tenant.ownerEmail}
+                </p>
+              </div>
+              <ul className="space-y-1.5 text-muted-foreground">
+                <li className="flex items-start gap-1.5">
+                  <PowerOff className="mt-0.5 size-3.5 shrink-0" /> The team is signed out and cannot use the workspace.
+                </li>
+                <li className="flex items-start gap-1.5">
+                  <CheckCircle2 className="mt-0.5 size-3.5 shrink-0" /> All rooms, bookings, guests and billing data are kept.
+                </li>
+                <li className="flex items-start gap-1.5">
+                  <Power className="mt-0.5 size-3.5 shrink-0" /> Reactivate it here any time with one click.
+                </li>
+              </ul>
             </div>
           );
         })()}
