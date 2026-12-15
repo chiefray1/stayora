@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import {
   ArrowRight,
   ArrowUpRight,
+  BadgePercent,
   BedDouble,
   Check,
   ChevronDown,
@@ -81,6 +82,10 @@ const comparison: { label: string; icon: typeof BedDouble; values: Record<PlanId
 ];
 
 const faqs = [
+  {
+    q: "Can I use Stayora without a subscription?",
+    a: "Yes. Instead of a monthly plan you can choose pay-as-you-sell and consent to pay Stayora 3% of all rooms you sell monthly. You get the full Professional suite and are invoiced monthly in your hotel's currency based on the room-nights you sold. You can switch back to a subscription plan at any time from Subscription & billing.",
+  },
   {
     q: "Can I change plans later?",
     a: "Yes. Upgrades apply immediately and we prorate the difference. Downgrades take effect at the end of your billing period. You can switch between monthly and annual billing at any time.",
@@ -231,6 +236,26 @@ export default function Pricing() {
                 </div>
               );
             })}
+          </div>
+          <div className="mt-4 flex flex-col items-start gap-4 rounded-2xl border border-[#0f766e]/30 bg-gradient-to-r from-[#0f766e]/[0.08] via-white to-transparent p-6 shadow-[0_18px_50px_-34px_rgba(11,31,51,0.45)] sm:flex-row sm:items-center">
+            <span className="grid size-11 shrink-0 place-items-center rounded-xl bg-[#0f766e]/10 text-[#0f766e]">
+              <BadgePercent className="size-5" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-[#0f766e]">Without subscription</p>
+              <h3 className="mt-1 font-display text-xl font-semibold">Pay as you sell — 3% of all rooms you sell monthly</h3>
+              <p className="mt-1 text-xs leading-relaxed text-slate-500">
+                Skip the monthly fee and consent to pay Stayora 3% of the room revenue you sell each month. You get the full
+                Professional suite with unlimited reservations, and pay nothing in months with no rooms sold. Tick the consent
+                box in your billing dashboard to switch, and Stayora invoices the 3% monthly.
+              </p>
+            </div>
+            <Link
+              to="/signup"
+              className="inline-flex shrink-0 items-center gap-2 rounded-xl border border-[#0f766e] px-4 py-2.5 text-xs font-semibold text-[#0f766e] transition hover:bg-[#0f766e] hover:text-white"
+            >
+              Start without a subscription <ArrowRight className="size-3.5" />
+            </Link>
           </div>
           <p className="mt-5 text-center text-[11px] text-slate-400">
             Need more than 100 rooms? <Link to="/auth" className="font-semibold text-[#0f766e] hover:underline">Talk to us about a custom plan</Link> or add capacity from your billing dashboard.

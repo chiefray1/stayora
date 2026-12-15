@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -34,6 +35,7 @@ import {
   type PlanId,
   type PlanSettings,
 } from "../lib/plans";
+import { formatMoney } from "../lib/commission";
 import { downloadCsv, prettyDate, shortDate, timeAgo } from "../lib/format";
 import {
   Button,
@@ -61,6 +63,7 @@ const statusTone: Record<string, string> = {
   suspended: "bg-rose-50 text-rose-700 border-rose-200",
   cancelled: "bg-amber-50 text-amber-800 border-amber-200",
   expired: "bg-rose-50 text-rose-700 border-rose-200",
+  commission: "bg-[#0f766e]/10 text-[#0f766e] border-[#0f766e]/30",
 };
 
 export default function PlatformSubscriptions() {
@@ -104,25 +107,38 @@ export default function PlatformSubscriptions() {
         const addOnMonthly = state.addOns
           .filter((entry) => entry.hotelId === tenant.id && entry.status === "active")
           .reduce((sum, entry) => sum + (settings.addOns.find((item) => item.id === entry.addOnId)?.priceMonthly ?? 0), 0);
-        return { tenant, sub, plan, mrr: Math.max(0, planMonthly + addOnMonthly) };
+        // Pay-as-you-sell hotels pay no subscription; they are billed 3% commission from the Admin console.
+        const commission = state.billingModels[tenant.id] === "commission";
+        return { tenant, sub, plan, commission, mrr: commission ? 0 : Math.max(0, planMonthly + addOnMonthly) };
       }),
-    [subscriptions, settings, state.addOns],
+    [subscriptions, settings, state.addOns, state.billingModels],
   );
 
+  const commissionCount = enriched.filter((row) => row.commission).length;
   const mrr = enriched.reduce((sum, row) => sum + row.mrr, 0);
   const paying = enriched.filter((row) => row.mrr > 0);
-  const overdue = enriched.filter((row) => row.sub.status === "past_due" || row.sub.status === "expired");
+  const overdue = enriched.filter(
+    (row) => !row.commission && (row.sub.status === "past_due" || row.sub.status === "expired"),
+  );
   const suspended = enriched.filter((row) => row.sub.status === "suspended");
 
   const distribution = PLAN_ORDER.map((planId) => ({
     planId,
-    count: enriched.filter((row) => row.sub.planId === planId).length,
-    revenue: enriched.filter((row) => row.sub.planId === planId).reduce((sum, row) => sum + row.mrr, 0),
+    count: enriched.filter((row) => !row.commission && row.sub.planId === planId).length,
+    revenue: enriched.filter((row) => !row.commission && row.sub.planId === planId).reduce((sum, row) => sum + row.mrr, 0),
   }));
 
   const filtered = enriched.filter((row) => {
-    if (statusFilter !== "all" && row.sub.status !== statusFilter) return false;
-    if (planFilter !== "all" && row.sub.planId !== planFilter) return false;
+    if (statusFilter === "commission") {
+      if (!row.commission) return false;
+    } else if (statusFilter !== "all" && row.sub.status !== statusFilter) {
+      return false;
+    }
+    if (planFilter === "commission") {
+      if (!row.commission) return false;
+    } else if (planFilter !== "all") {
+      if (row.commission || row.sub.planId !== planFilter) return false;
+    }
     if (query.trim()) {
       const q = query.toLowerCase();
       return (
@@ -164,15 +180,16 @@ export default function PlatformSubscriptions() {
 
   const exportPlatform = () => {
     downloadCsv("stayora-platform-subscriptions.csv", [
-      ["Hotel", "Hotel ID", "Plan", "Status", "Cycle", "MRR (USD)", "Renews", "Owner"],
+      ["Hotel", "Hotel ID", "Billing model", "Plan", "Status", "Cycle", "MRR (USD)", "Renews", "Owner"],
       ...enriched.map((row) => [
         row.tenant.name,
         row.tenant.id,
-        row.sub.planId,
-        row.sub.status,
-        row.sub.cycle,
+        row.commission ? "Pay as you sell (3%)" : "Subscription",
+        row.commission ? "Pay as you sell" : row.sub.planId,
+        row.commission ? "commission" : row.sub.status,
+        row.commission ? "commission monthly" : row.sub.cycle,
         row.mrr.toFixed(2),
-        row.sub.expiresAt.slice(0, 10),
+        row.commission ? "" : row.sub.expiresAt.slice(0, 10),
         row.tenant.ownerEmail,
       ]),
     ]);
@@ -206,12 +223,30 @@ export default function PlatformSubscriptions() {
             <Button variant="outline" size="sm" onClick={exportPlatform}>
               <Download className="size-4" /> Export
             </Button>
+            <Link
+              to="/admin"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#0f766e]/30 bg-[#0f766e]/5 px-3 py-2 text-xs font-semibold text-[#0f766e] transition hover:bg-[#0f766e]/10"
+            >
+              <Wallet className="size-3.5" /> Commission console
+            </Link>
             <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide text-emerald-700">
               <ShieldCheck className="size-3" /> Platform mode
             </span>
           </div>
         }
       />
+
+      {commissionCount > 0 && (
+        <div className="mb-4 flex flex-wrap items-center gap-2 rounded-lg border border-[#0f766e]/25 bg-[#0f766e]/5 px-3.5 py-2.5 text-xs text-[#0f766e]">
+          <Sparkles className="size-4 shrink-0" />
+          <span className="min-w-0 flex-1">
+            {commissionCount} workspace{commissionCount === 1 ? " is" : "s are"} on <strong>pay as you sell</strong> — no
+            subscription fee, Stayora takes 3% of rooms sold monthly. They are excluded from MRR and invoiced from the
+            Admin console&apos;s Pay as you sell tab.
+          </span>
+          <Link to="/admin" className="font-semibold underline underline-offset-2">Open Admin console</Link>
+        </div>
+      )}
 
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <StatCard label="MRR" value={usd(mrr)} delta={`${paying.length} paying workspaces`} up icon={BadgeDollarSign} />
@@ -253,7 +288,7 @@ export default function PlatformSubscriptions() {
                 );
               })}
             </div>
-            <div className="mt-5 grid gap-3 sm:grid-cols-3">
+            <div className="mt-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
               {PLAN_ORDER.map((planId) => {
                 const plan = planFor(planId, settings);
                 const count = distribution.find((row) => row.planId === planId)?.count ?? 0;
@@ -265,6 +300,11 @@ export default function PlatformSubscriptions() {
                   </div>
                 );
               })}
+              <div className="rounded-lg border border-[#0f766e]/25 bg-[#0f766e]/5 px-3 py-2.5">
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-[#0f766e]">Pay as you sell</p>
+                <p className="mt-0.5 font-display text-lg font-semibold">3%<span className="text-[10px] font-normal text-muted-foreground">/rooms sold</span></p>
+                <p className="text-[10px] text-muted-foreground">{commissionCount} workspace{commissionCount === 1 ? "" : "s"} · no subscription</p>
+              </div>
             </div>
           </SectionCard>
 
@@ -307,7 +347,11 @@ export default function PlatformSubscriptions() {
                   </span>
                   <span className="text-muted-foreground">{event.detail}</span>
                   <span className="ml-auto flex items-center gap-2 text-[10px] text-muted-foreground">
-                    {typeof event.amount === "number" && event.amount > 0 && <span className="font-semibold text-foreground">{usd(event.amount, 2)}</span>}
+                    {typeof event.amount === "number" && event.amount > 0 && (
+                      <span className="font-semibold text-foreground">
+                        {event.currency ? formatMoney(event.amount, event.currency, 2) : usd(event.amount, 2)}
+                      </span>
+                    )}
                     {event.actor} · {timeAgo(event.at)}
                   </span>
                 </li>
@@ -332,14 +376,17 @@ export default function PlatformSubscriptions() {
                 <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
                 <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search workspace…" className="w-44 pl-8" />
               </div>
-              <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="w-32">
-                {["all", "active", "trial", "free", "past_due", "suspended", "cancelled", "expired"].map((status) => (
-                  <option key={status} value={status}>{status === "all" ? "All statuses" : status.replace("_", " ")}</option>
+              <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="w-36">
+                {["all", "active", "trial", "free", "past_due", "suspended", "cancelled", "expired", "commission"].map((status) => (
+                  <option key={status} value={status}>
+                    {status === "all" ? "All statuses" : status === "commission" ? "Pay as you sell" : status.replace("_", " ")}
+                  </option>
                 ))}
               </Select>
-              <Select value={planFilter} onChange={(e) => setPlanFilter(e.target.value)} className="w-32">
+              <Select value={planFilter} onChange={(e) => setPlanFilter(e.target.value)} className="w-36">
                 <option value="all">All plans</option>
                 {PLAN_ORDER.map((planId) => <option key={planId} value={planId}>{planFor(planId, settings).name.replace("Stayora ", "")}</option>)}
+                <option value="commission">Pay as you sell</option>
               </Select>
             </div>
           }
@@ -364,15 +411,31 @@ export default function PlatformSubscriptions() {
                       <p className="text-xs font-semibold">{row.tenant.name}</p>
                       <p className="text-[10px] text-muted-foreground">{row.tenant.city} · {row.tenant.id}</p>
                     </td>
-                    <td><span className="text-xs font-medium">{row.plan.name.replace("Stayora ", "")}</span></td>
                     <td>
-                      <span className={cn("rounded-full border px-2 py-0.5 text-[9px] font-semibold uppercase", statusTone[row.sub.status] ?? statusTone.free)}>
-                        {row.sub.status.replace("_", " ")}
+                      {row.commission ? (
+                        <>
+                          <span className="text-xs font-medium">Pay as you sell</span>
+                          <span className="block text-[10px] text-muted-foreground">3% of rooms sold monthly</span>
+                        </>
+                      ) : (
+                        <span className="text-xs font-medium">{row.plan.name.replace("Stayora ", "")}</span>
+                      )}
+                    </td>
+                    <td>
+                      <span
+                        className={cn(
+                          "rounded-full border px-2 py-0.5 text-[9px] font-semibold uppercase",
+                          row.commission
+                            ? statusTone.commission
+                            : statusTone[row.sub.status] ?? statusTone.free,
+                        )}
+                      >
+                        {row.commission ? "pay as you sell" : row.sub.status.replace("_", " ")}
                       </span>
                     </td>
-                    <td className="text-xs capitalize text-muted-foreground">{row.sub.cycle}</td>
-                    <td className="text-xs text-muted-foreground">{shortDate(row.sub.nextBillingDate)}</td>
-                    <td className="text-right text-xs font-semibold tabular-nums">{usd(row.mrr)}</td>
+                    <td className="text-xs capitalize text-muted-foreground">{row.commission ? "commission" : row.sub.cycle}</td>
+                    <td className="text-xs text-muted-foreground">{row.commission ? "No subscription" : shortDate(row.sub.nextBillingDate)}</td>
+                    <td className="text-right text-xs font-semibold tabular-nums">{row.commission ? "3% of sales" : usd(row.mrr)}</td>
                     <td>
                       <div className="flex flex-wrap justify-end gap-1">
                         <Button size="sm" variant="outline" onClick={() => { setAction({ kind: "assign", hotelId: row.tenant.id }); setActionPlan(row.sub.planId); setActionCycle(row.sub.cycle); setActionDays(30); }}>

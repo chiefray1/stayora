@@ -5,22 +5,28 @@ import {
   AlertTriangle,
   ArrowRightLeft,
   ArrowUpRight,
+  BadgePercent,
   Ban,
   BedDouble,
   Building2,
   CalendarClock,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Download,
   FileText,
   Gauge,
+  HandCoins,
   KeyRound,
   MapPin,
   Pencil,
+  Percent,
   Plus,
   Power,
   PowerOff,
   RefreshCw,
   Search,
+  Send,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
@@ -48,11 +54,23 @@ import {
   type Tenant,
   type TenantPlan,
 } from "../lib/tenants";
-import { useSubscription } from "../lib/subscription";
+import { useSubscription, type CommissionInvoice } from "../lib/subscription";
 import { useStore } from "../lib/store";
 import { PLAN_ORDER, formatLimit, planFor, usd, type BillingCycle, type SubscriptionStatus } from "../lib/plans";
 import { purgeWorkspaceStorage, readWorkspaceUsage, type WorkspaceUsage } from "../lib/admin";
-import { downloadCsv, shortDate, timeAgo } from "../lib/format";
+import {
+  COMMISSION_RATE_PCT,
+  commissionConsentStatement,
+  commissionInvoiceCsvRows,
+  commissionStatusOf,
+  currentPeriod,
+  formatMoney,
+  formatMoneyCompact,
+  normalizePeriod,
+  periodLabel,
+  shiftPeriod,
+} from "../lib/commission";
+import { downloadCsv, prettyDate, shortDate, timeAgo } from "../lib/format";
 import {
   Button,
   Field,
@@ -68,7 +86,24 @@ import {
   cn,
 } from "../components/ui";
 
-type Tab = "overview" | "workspaces" | "subscriptions" | "users" | "activity";
+type Tab = "overview" | "workspaces" | "subscriptions" | "commission" | "users" | "activity";
+
+const sumByCurrency = (entries: { currency: string; amount: number }[]) => {
+  const totals: Record<string, number> = {};
+  entries.forEach(({ currency, amount }) => {
+    if (!Number.isFinite(amount)) return;
+    totals[currency] = (totals[currency] ?? 0) + amount;
+  });
+  return totals;
+};
+
+const compactTotals = (totals: Record<string, number>, fallback = "—") => {
+  const parts = Object.entries(totals)
+    .filter(([, value]) => Math.abs(value) > 0.004)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([currency, value]) => formatMoneyCompact(value, currency));
+  return parts.length ? parts.join(" · ") : fallback;
+};
 
 interface WorkspaceForm {
   name: string;
@@ -140,6 +175,12 @@ export default function Admin() {
     reactivateSubscription,
     subscriptionFor,
     removeWorkspaceBilling,
+    commissionUsageFor,
+    createCommissionInvoice,
+    sendCommissionInvoice,
+    markCommissionInvoicePaid,
+    markCommissionInvoiceOverdue,
+    voidCommissionInvoice,
   } = useSubscription();
   const navigate = useNavigate();
 
@@ -147,6 +188,8 @@ export default function Admin() {
   const [query, setQuery] = useState("");
   const [planFilter, setPlanFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
+  const [modelFilter, setModelFilter] = useState("all");
+  const [commissionPeriod, setCommissionPeriod] = useState(() => currentPeriod());
   const [workspaceFilter, setWorkspaceFilter] = useState("all");
   const [roleFilter, setRoleFilter] = useState("all");
   const [accountStatusFilter, setAccountStatusFilter] = useState("all");
@@ -199,6 +242,16 @@ export default function Admin() {
   });
   const [deactivateTargetId, setDeactivateTargetId] = useState<string | null>(null);
 
+  const [invoiceModal, setInvoiceModal] = useState<{
+    tenantId: string;
+    period: string;
+    invoiceId?: string;
+  } | null>(null);
+  const [invoiceNotes, setInvoiceNotes] = useState("");
+  const [invoiceSendTo, setInvoiceSendTo] = useState("");
+  const [invoiceReference, setInvoiceReference] = useState("");
+  const [invoiceError, setInvoiceError] = useState("");
+
   const roleNames = useMemo(() => {
     const names = db.roles.map((role) => role.name).filter((name) => name !== "Superadmin");
     return names.length ? names : fallbackRoles;
@@ -232,12 +285,14 @@ export default function Admin() {
   const mrr = useMemo(
     () =>
       tenants.reduce((sum, tenant) => {
+        // Hotels on pay-as-you-sell pay no subscription — they contribute commission instead.
+        if (state.billingModels[tenant.id] === "commission") return sum;
         const sub = state.subscriptions[tenant.id] ?? subscriptionFor(tenant.id);
         if (sub.status === "suspended" || sub.status === "expired") return sum;
         const plan = planFor(sub.planId, settings);
         return sum + (sub.cycle === "yearly" ? plan.yearly / 12 : plan.monthly);
       }, 0),
-    [tenants, state.subscriptions, settings, subscriptionFor],
+    [tenants, state.subscriptions, state.billingModels, settings, subscriptionFor],
   );
 
   const totalUsers = accountRows.length;
@@ -250,23 +305,127 @@ export default function Admin() {
       tenants.map((tenant) => ({
         tenant,
         sub: state.subscriptions[tenant.id] ?? subscriptionFor(tenant.id),
+        model: (state.billingModels[tenant.id] ?? "subscription") as "subscription" | "commission",
       })),
-    [tenants, state.subscriptions, subscriptionFor],
+    [tenants, state.subscriptions, state.billingModels, subscriptionFor],
   );
 
   const suspendedCount = subscriptionRows.filter(
     ({ tenant, sub }) => tenant.status === "suspended" || sub.status === "suspended",
   ).length;
 
-  const activeSubs = subscriptionRows.filter(({ sub }) => sub.status === "active").length;
-  const trialSubs = subscriptionRows.filter(
-    ({ sub }) => sub.status === "trial" || sub.status === "free",
+  const activeSubs = subscriptionRows.filter(
+    ({ model, sub }) => model !== "commission" && sub.status === "active",
   ).length;
+  const trialSubs = subscriptionRows.filter(
+    ({ model, sub }) => model !== "commission" && (sub.status === "trial" || sub.status === "free"),
+  ).length;
+
+  /* Pay-as-you-sell (commission) ------------------------------------- */
+
+  const commissionRows = useMemo(
+    () =>
+      tenants.map((tenant) => {
+        const model = (state.billingModels[tenant.id] ?? "subscription") as "subscription" | "commission";
+        const usage = commissionUsageFor(tenant.id, commissionPeriod);
+        const consent = state.consents[tenant.id] ?? null;
+        const invoice =
+          state.commissionInvoices.find(
+            (entry) =>
+              entry.hotelId === tenant.id && entry.period === usage.period && entry.status !== "void",
+          ) ?? null;
+        return { tenant, model, usage, consent, invoice };
+      }),
+    [
+      tenants,
+      state.billingModels,
+      state.consents,
+      state.commissionInvoices,
+      commissionPeriod,
+      commissionUsageFor,
+      version,
+    ],
+  );
+
+  const commissionHotels = useMemo(
+    () => commissionRows.filter((row) => row.model === "commission"),
+    [commissionRows],
+  );
+
+  const invoiceLedger = useMemo(
+    () =>
+      state.commissionInvoices
+        .map((invoice) => ({ invoice, status: commissionStatusOf(invoice) }))
+        .sort(
+          (left, right) =>
+            new Date(right.invoice.createdAt).getTime() - new Date(left.invoice.createdAt).getTime(),
+        ),
+    [state.commissionInvoices],
+  );
+
+  const commissionStats = useMemo(() => {
+    const live = invoiceLedger.filter(({ status }) => status !== "draft" && status !== "void");
+    const open = invoiceLedger.filter(({ status }) => status === "sent" || status === "overdue");
+    const paid = invoiceLedger.filter(({ status }) => status === "paid");
+    const projected = sumByCurrency(
+      commissionHotels
+        .filter((row) => row.usage.commission > 0)
+        .map((row) => ({ currency: row.tenant.currency, amount: row.usage.commission })),
+    );
+    return {
+      projectedTotals: projected,
+      projectedLabel: compactTotals(projected, "No sales yet"),
+      roomRevenueTotals: sumByCurrency(
+        commissionHotels.map((row) => ({ currency: row.tenant.currency, amount: row.usage.roomRevenue })),
+      ),
+      roomsSold: commissionHotels.reduce((sum, row) => sum + row.usage.roomsSold, 0),
+      hotelsWithSales: commissionHotels.filter((row) => row.usage.roomsSold > 0).length,
+      invoicedTotals: sumByCurrency(
+        live.map(({ invoice }) => ({ currency: invoice.currency, amount: invoice.commission })),
+      ),
+      invoicedCount: live.length,
+      outstandingTotals: sumByCurrency(
+        open.map(({ invoice }) => ({ currency: invoice.currency, amount: invoice.commission })),
+      ),
+      outstandingCount: open.length,
+      overdueCount: open.filter(({ status }) => status === "overdue").length,
+      draftCount: invoiceLedger.filter(({ status }) => status === "draft").length,
+      collectedTotals: sumByCurrency(
+        paid.map(({ invoice }) => ({ currency: invoice.currency, amount: invoice.commission })),
+      ),
+      collectedCount: paid.length,
+    };
+  }, [commissionHotels, invoiceLedger]);
+
+  const monthPeriod = useMemo(() => currentPeriod(), []);
+  const monthCommission = useMemo(() => {
+    const commissionTenants = tenants.filter((tenant) => state.billingModels[tenant.id] === "commission");
+    const rows = commissionTenants.map((tenant) => ({
+      tenant,
+      usage: commissionUsageFor(tenant.id, monthPeriod),
+    }));
+    return {
+      hotelCount: commissionTenants.length,
+      roomsSold: rows.reduce((sum, row) => sum + row.usage.roomsSold, 0),
+      roomRevenue: sumByCurrency(
+        rows.map((row) => ({ currency: row.tenant.currency, amount: row.usage.roomRevenue })),
+      ),
+      commission: sumByCurrency(
+        rows.map((row) => ({ currency: row.tenant.currency, amount: row.usage.commission })),
+      ),
+    };
+  }, [tenants, state.billingModels, commissionUsageFor, monthPeriod, version]);
 
   const filteredSubscriptions = useMemo(
     () =>
-      subscriptionRows.filter(({ tenant, sub }) => {
-        if (statusFilter !== "all" && sub.status !== statusFilter && tenant.status !== statusFilter) {
+      subscriptionRows.filter(({ tenant, sub, model }) => {
+        if (statusFilter === "commission") {
+          if (model !== "commission") return false;
+        } else if (
+          statusFilter !== "all" &&
+          sub.status !== statusFilter &&
+          tenant.status !== statusFilter
+        ) {
           return false;
         }
         if (query.trim()) {
@@ -286,8 +445,21 @@ export default function Admin() {
     () =>
       tenants.filter((tenant) => {
         const sub = state.subscriptions[tenant.id] ?? subscriptionFor(tenant.id);
-        if (planFilter !== "all" && sub.planId !== planFilter) return false;
-        if (statusFilter !== "all" && sub.status !== statusFilter && tenant.status !== statusFilter) return false;
+        const model = state.billingModels[tenant.id] ?? "subscription";
+        if (planFilter === "commission") {
+          if (model !== "commission") return false;
+        } else if (planFilter !== "all") {
+          if (model === "commission" || sub.planId !== planFilter) return false;
+        }
+        if (statusFilter === "commission") {
+          if (model !== "commission") return false;
+        } else if (
+          statusFilter !== "all" &&
+          sub.status !== statusFilter &&
+          tenant.status !== statusFilter
+        ) {
+          return false;
+        }
         if (query.trim()) {
           const q = query.toLowerCase();
           return (
@@ -299,7 +471,25 @@ export default function Admin() {
         }
         return true;
       }),
-    [tenants, state.subscriptions, subscriptionFor, planFilter, statusFilter, query],
+    [tenants, state.subscriptions, state.billingModels, subscriptionFor, planFilter, statusFilter, query],
+  );
+
+  const filteredCommissionRows = useMemo(
+    () =>
+      commissionRows.filter(({ tenant, model }) => {
+        if (modelFilter !== "all" && model !== modelFilter) return false;
+        if (query.trim()) {
+          const q = query.toLowerCase();
+          return (
+            tenant.name.toLowerCase().includes(q) ||
+            tenant.city.toLowerCase().includes(q) ||
+            tenant.ownerEmail.toLowerCase().includes(q) ||
+            tenant.id.toLowerCase().includes(q)
+          );
+        }
+        return true;
+      }),
+    [commissionRows, modelFilter, query],
   );
 
   const filteredAccounts = useMemo(
@@ -380,9 +570,17 @@ export default function Admin() {
   const currentPlanOf = (tenantId: string) =>
     state.subscriptions[tenantId]?.planId ?? subscriptionFor(tenantId).planId;
 
+  const modelOf = (tenantId: string) => state.billingModels[tenantId] ?? "subscription";
+
   const attentionWorkspaces = tenants.filter((tenant) => {
     const sub = state.subscriptions[tenant.id] ?? subscriptionFor(tenant.id);
-    return tenant.status === "suspended" || sub.status === "past_due" || sub.status === "expired";
+    if (tenant.status === "suspended" || sub.status === "suspended") return true;
+    if (modelOf(tenant.id) === "commission") {
+      return state.commissionInvoices.some(
+        (invoice) => invoice.hotelId === tenant.id && commissionStatusOf(invoice) === "overdue",
+      );
+    }
+    return sub.status === "past_due" || sub.status === "expired";
   });
 
   const resetFeedback = () => {
@@ -733,7 +931,7 @@ export default function Admin() {
 
   const exportWorkspaces = () => {
     downloadCsv("stayora-workspaces.csv", [
-      ["Workspace", "ID", "Owner", "Owner email", "City", "Country", "Plan", "Status", "Users", "Rooms", "Created"],
+      ["Workspace", "ID", "Owner", "Owner email", "City", "Country", "Billing model", "Plan", "Status", "Users", "Rooms", "Created"],
       ...tenants.map((tenant) => [
         tenant.name,
         tenant.id,
@@ -741,6 +939,7 @@ export default function Admin() {
         tenant.ownerEmail,
         tenant.city,
         tenant.country,
+        modelOf(tenant.id) === "commission" ? `Pay as you sell (${COMMISSION_RATE_PCT}%)` : "Subscription",
         currentPlanOf(tenant.id),
         tenant.status,
         String(listWorkspaceAccounts(tenant.id).length),
@@ -752,20 +951,191 @@ export default function Admin() {
 
   const exportSubscriptions = () => {
     downloadCsv("stayora-subscriptions.csv", [
-      ["Workspace", "Plan", "Billing", "Status", "Access ends", "Auto-renew", "Monthly (USD)"],
-      ...subscriptionRows.map(({ tenant, sub }) => {
+      ["Workspace", "Billing model", "Plan", "Billing", "Status", "Access ends", "Auto-renew", "Monthly (USD)"],
+      ...subscriptionRows.map(({ tenant, sub, model }) => {
         const plan = planFor(sub.planId, settings);
+        const commission = model === "commission";
         return [
           tenant.name,
-          plan.name,
-          sub.cycle,
-          sub.status,
-          sub.expiresAt.slice(0, 10),
-          sub.autoRenew ? "yes" : "no",
-          String(sub.cycle === "yearly" ? Math.round(plan.yearly / 12) : plan.monthly),
+          commission ? `Pay as you sell (${COMMISSION_RATE_PCT}%)` : "Subscription",
+          commission ? "Pay as you sell" : plan.name,
+          commission ? "commission monthly" : sub.cycle,
+          commission ? "commission" : sub.status,
+          commission ? "" : sub.expiresAt.slice(0, 10),
+          commission ? "no" : sub.autoRenew ? "yes" : "no",
+          commission
+            ? `${COMMISSION_RATE_PCT}% of room sales`
+            : String(sub.cycle === "yearly" ? Math.round(plan.yearly / 12) : plan.monthly),
         ];
       }),
     ]);
+  };
+
+  const exportCommission = () => {
+    downloadCsv(`stayora-commission-${commissionPeriod}.csv`, [
+      [
+        "Workspace",
+        "ID",
+        "Owner email",
+        "City",
+        "Currency",
+        "Billing model",
+        "Consent",
+        "Consented on",
+        "Consented by",
+        "Period",
+        "Rooms sold (room-nights)",
+        "Bookings",
+        "Room revenue",
+        `Commission (${COMMISSION_RATE_PCT}%)`,
+        "Invoice",
+        "Invoice status",
+      ],
+      ...commissionRows.map(({ tenant, model, usage, consent, invoice }) => [
+        tenant.name,
+        tenant.id,
+        tenant.ownerEmail,
+        tenant.city,
+        tenant.currency,
+        model === "commission" ? `Pay as you sell (${COMMISSION_RATE_PCT}%)` : "Subscription",
+        model === "commission" ? (consent ? "Consented" : "Missing consent") : "N/A",
+        consent?.consentedAt.slice(0, 10) ?? "",
+        consent?.acceptedBy ?? "",
+        periodLabel(usage.period),
+        String(usage.roomsSold),
+        String(usage.reservations),
+        usage.roomRevenue.toFixed(2),
+        model === "commission" ? usage.commission.toFixed(2) : "0.00",
+        invoice?.number ?? "",
+        invoice ? commissionStatusOf(invoice) : "",
+      ]),
+    ]);
+  };
+
+  const exportCommissionInvoices = () => {
+    downloadCsv("stayora-commission-invoices.csv", [
+      ["Invoice", "Workspace", "Period", "Rooms sold", "Room revenue", "Currency", "Rate %", "Commission", "Status", "Created", "Sent", "Sent to", "Due", "Paid", "Reference"],
+      ...invoiceLedger.map(({ invoice, status }) => {
+        const tenant = tenants.find((item) => item.id === invoice.hotelId);
+        return [
+          invoice.number,
+          tenant?.name ?? invoice.hotelId,
+          invoice.period,
+          String(invoice.roomsSold),
+          invoice.roomRevenue.toFixed(2),
+          invoice.currency,
+          String(invoice.ratePct),
+          invoice.commission.toFixed(2),
+          status,
+          invoice.createdAt.slice(0, 10),
+          invoice.sentAt?.slice(0, 10) ?? "",
+          invoice.sentTo ?? "",
+          invoice.dueAt?.slice(0, 10) ?? "",
+          invoice.paidAt?.slice(0, 10) ?? "",
+          invoice.reference ?? "",
+        ];
+      }),
+    ]);
+  };
+
+  /* ------------------------------------------- commission invoice actions */
+
+  const openCreateInvoice = (tenant: Tenant, period: string) => {
+    resetFeedback();
+    setInvoiceError("");
+    setInvoiceNotes("");
+    setInvoiceSendTo(tenant.ownerEmail);
+    setInvoiceReference("");
+    setInvoiceModal({ tenantId: tenant.id, period: normalizePeriod(period) });
+  };
+
+  const openExistingInvoice = (invoice: CommissionInvoice) => {
+    resetFeedback();
+    setInvoiceError("");
+    const tenant = tenants.find((entry) => entry.id === invoice.hotelId);
+    setInvoiceNotes(invoice.notes ?? "");
+    setInvoiceSendTo(invoice.sentTo ?? tenant?.ownerEmail ?? "");
+    setInvoiceReference(invoice.reference ?? "");
+    setInvoiceModal({ tenantId: invoice.hotelId, period: invoice.period, invoiceId: invoice.id });
+  };
+
+  const createInvoiceFromModal = (sendNow: boolean) => {
+    if (!invoiceModal) return;
+    resetFeedback();
+    setInvoiceError("");
+    const tenant = tenants.find((entry) => entry.id === invoiceModal.tenantId);
+    if (!tenant) return;
+    const recipient = invoiceSendTo.trim() || tenant.ownerEmail;
+    const created = createCommissionInvoice(
+      tenant.id,
+      invoiceModal.period,
+      invoiceNotes,
+      sendNow ? recipient : undefined,
+    );
+    if (!created) {
+      setInvoiceError(
+        "No invoice was created — this hotel is not on pay-as-you-sell, already has an invoice for this month, or sold no rooms in the period.",
+      );
+      return;
+    }
+    setInvoiceModal({ tenantId: tenant.id, period: created.period, invoiceId: created.id });
+    setInvoiceNotes(created.notes ?? "");
+    if (created.status === "sent") {
+      setInvoiceReference("");
+      setNotice(
+        `Commission invoice ${created.number} for ${periodLabel(created.period)} sent to ${created.sentTo} — ${formatMoney(created.commission, created.currency, 2)}.`,
+      );
+    } else {
+      setNotice(
+        `Draft commission invoice ${created.number} for ${periodLabel(created.period)} created — ${formatMoney(created.commission, created.currency, 2)}.`,
+      );
+    }
+  };
+
+  const sendInvoiceFromModal = () => {
+    if (!invoiceModal?.invoiceId) return;
+    resetFeedback();
+    setInvoiceError("");
+    const invoice = state.commissionInvoices.find((entry) => entry.id === invoiceModal.invoiceId);
+    if (!invoice) return;
+    const updated = sendCommissionInvoice(invoice.id, invoiceSendTo.trim() || undefined);
+    if (!updated) {
+      setInvoiceError("This invoice cannot be sent in its current state.");
+      return;
+    }
+    setNotice(
+      `Commission invoice ${updated.number} sent to ${updated.sentTo}${updated.dueAt ? ` · due ${prettyDate(updated.dueAt)}` : ""}.`,
+    );
+  };
+
+  const markInvoicePaid = () => {
+    if (!invoiceModal?.invoiceId) return;
+    resetFeedback();
+    setInvoiceError("");
+    const invoice = state.commissionInvoices.find((entry) => entry.id === invoiceModal.invoiceId);
+    if (!invoice) return;
+    markCommissionInvoicePaid(invoice.id, invoiceReference.trim() || undefined);
+    setNotice(`Commission invoice ${invoice.number} marked as paid${invoiceReference.trim() ? ` · ref ${invoiceReference.trim()}` : ""}.`);
+  };
+
+  const markInvoiceOverdue = () => {
+    if (!invoiceModal?.invoiceId) return;
+    resetFeedback();
+    setInvoiceError("");
+    const invoice = state.commissionInvoices.find((entry) => entry.id === invoiceModal.invoiceId);
+    if (!invoice) return;
+    markCommissionInvoiceOverdue(invoice.id);
+    setNotice(`Commission invoice ${invoice.number} marked overdue.`);
+  };
+
+  const voidInvoice = () => {
+    if (!invoiceModal?.invoiceId) return;
+    resetFeedback();
+    setInvoiceError("");
+    const invoice = state.commissionInvoices.find((entry) => entry.id === invoiceModal.invoiceId);
+    if (!invoice) return;
+    voidCommissionInvoice(invoice.id);
+    setNotice(`Commission invoice ${invoice.number} voided. You can raise a new invoice for ${periodLabel(invoice.period)} if needed.`);
   };
 
   const exportUsers = () => {
@@ -781,6 +1151,23 @@ export default function Admin() {
       ]),
     ]);
   };
+
+  /* ------------------------------------------------ commission invoice view */
+
+  const invoiceModalTenant = invoiceModal
+    ? tenants.find((tenant) => tenant.id === invoiceModal.tenantId)
+    : undefined;
+  const invoiceRecord = invoiceModal?.invoiceId
+    ? state.commissionInvoices.find((invoice) => invoice.id === invoiceModal.invoiceId)
+    : undefined;
+  const invoiceUsage =
+    invoiceModal && !invoiceRecord
+      ? commissionUsageFor(invoiceModal.tenantId, invoiceModal.period)
+      : null;
+  const invoiceRecordStatus = invoiceRecord ? commissionStatusOf(invoiceRecord) : null;
+  const invoiceCurrency = invoiceRecord?.currency ?? invoiceModalTenant?.currency ?? "USD";
+  const invoicePeriod = invoiceRecord?.period ?? invoiceUsage?.period ?? invoiceModal?.period ?? currentPeriod();
+  const invoiceConsent = invoiceModal ? state.consents[invoiceModal.tenantId] ?? null : null;
 
   /* ------------------------------------------------------------------- view */
 
@@ -820,6 +1207,7 @@ export default function Admin() {
           { id: "overview", label: "Overview" },
           { id: "workspaces", label: `Workspaces (${tenants.length})` },
           { id: "subscriptions", label: "Subscriptions" },
+          { id: "commission", label: `Pay as you sell${commissionStats.outstandingCount + commissionStats.draftCount > 0 ? ` (${commissionStats.outstandingCount + commissionStats.draftCount})` : ""}` },
           { id: "users", label: `Users (${totalUsers})` },
           { id: "activity", label: "Activity" },
         ]}
@@ -841,16 +1229,71 @@ export default function Admin() {
               hint={disabledUsers ? `${disabledUsers} disabled login${disabledUsers === 1 ? "" : "s"}` : "All logins active"}
               icon={Users}
             />
-            <StatCard label="MRR" value={usd(mrr)} hint="Active subscriptions" up icon={TrendingUp} tone="green" />
+            <StatCard label="MRR" value={usd(mrr)} hint="Active subscriptions (excl. commission)" up icon={TrendingUp} tone="green" />
             <StatCard label="New this month" value={String(newThisMonth)} hint="Self-serve and provisioned" icon={Sparkles} />
           </div>
+
+          <SectionCard
+            title="Pay as you sell"
+            subtitle={`Hotels without a subscription pay ${COMMISSION_RATE_PCT}% of rooms sold monthly · ${periodLabel(monthPeriod)}`}
+            action={
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => { resetFeedback(); setTab("commission"); }}
+              >
+                <BadgePercent className="size-3.5" /> Open commission console
+              </Button>
+            }
+          >
+            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+              <div className="rounded-lg border border-[#0f766e]/25 bg-[#0f766e]/5 px-3 py-2.5">
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-[#0f766e]">Hotels on commission</p>
+                <p className="mt-0.5 font-display text-xl font-semibold">
+                  {monthCommission.hotelCount}
+                  <span className="text-[10px] font-normal text-muted-foreground"> / {tenants.length} hotels</span>
+                </p>
+                <p className="text-[10px] text-muted-foreground">Consented · no subscription</p>
+              </div>
+              <div className="rounded-lg border border-border px-3 py-2.5">
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Rooms sold this month</p>
+                <p className="mt-0.5 font-display text-xl font-semibold">
+                  {monthCommission.roomsSold}
+                  <span className="text-[10px] font-normal text-muted-foreground"> room-nights</span>
+                </p>
+                <p className="text-[10px] text-muted-foreground">
+                  {compactTotals(monthCommission.roomRevenue, "No room revenue")} room revenue
+                </p>
+              </div>
+              <div className="rounded-lg border border-border px-3 py-2.5">
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                  Commission this month ({COMMISSION_RATE_PCT}%)
+                </p>
+                <p className="mt-0.5 truncate font-display text-xl font-semibold" title={compactTotals(monthCommission.commission, "—")}>
+                  {compactTotals(monthCommission.commission, "—")}
+                </p>
+                <p className="text-[10px] text-muted-foreground">Projected from live room sales</p>
+              </div>
+              <div className="rounded-lg border border-border px-3 py-2.5">
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Commission outstanding</p>
+                <p className="mt-0.5 truncate font-display text-xl font-semibold" title={compactTotals(commissionStats.outstandingTotals, "—")}>
+                  {compactTotals(commissionStats.outstandingTotals, "—")}
+                </p>
+                <p className="text-[10px] text-muted-foreground">
+                  {commissionStats.outstandingCount} open · {commissionStats.overdueCount} overdue · {commissionStats.collectedCount} paid
+                </p>
+              </div>
+            </div>
+          </SectionCard>
 
           <div className="grid gap-4 xl:grid-cols-3">
             <SectionCard title="Plan distribution" subtitle="Workspaces by package" className="xl:col-span-2">
               <div className="space-y-4">
                 {PLAN_ORDER.map((planId) => {
                   const plan = planFor(planId, settings);
-                  const count = tenants.filter((tenant) => currentPlanOf(tenant.id) === planId).length;
+                  const count = tenants.filter(
+                    (tenant) => modelOf(tenant.id) !== "commission" && currentPlanOf(tenant.id) === planId,
+                  ).length;
                   const pct = tenants.length ? Math.round((count / tenants.length) * 100) : 0;
                   return (
                     <div key={planId}>
@@ -862,6 +1305,21 @@ export default function Admin() {
                     </div>
                   );
                 })}
+                {(() => {
+                  const count = tenants.filter((tenant) => modelOf(tenant.id) === "commission").length;
+                  const pct = tenants.length ? Math.round((count / tenants.length) * 100) : 0;
+                  return (
+                    <div>
+                      <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
+                        <span className="font-medium">Pay as you sell</span>
+                        <span className="text-muted-foreground">
+                          {count} workspace{count === 1 ? "" : "s"} · {pct}% · {COMMISSION_RATE_PCT}% of rooms sold
+                        </span>
+                      </div>
+                      <Progress value={pct} tone="blue" />
+                    </div>
+                  );
+                })()}
               </div>
               <div className="mt-5 grid gap-3 sm:grid-cols-3">
                 {PLAN_ORDER.map((planId) => {
@@ -890,10 +1348,20 @@ export default function Admin() {
                   <li key={tenant.id} className="px-4 py-3">
                     <div className="flex items-center justify-between gap-2">
                       <p className="truncate text-xs font-semibold">{tenant.name}</p>
-                      <StatusPill status={isDeactivated(tenant) ? "suspended" : subscriptionOf(tenant.id).status} />
+                      <StatusPill
+                        status={
+                          isDeactivated(tenant)
+                            ? "suspended"
+                            : modelOf(tenant.id) === "commission"
+                              ? "overdue"
+                              : subscriptionOf(tenant.id).status
+                        }
+                      />
                     </div>
                     <p className="mt-0.5 text-[10px] text-muted-foreground">
-                      {planFor(currentPlanOf(tenant.id), settings).name} · {tenant.city}
+                      {modelOf(tenant.id) === "commission"
+                        ? `Pay as you sell · overdue commission invoice · ${tenant.city}`
+                        : `${planFor(currentPlanOf(tenant.id), settings).name} · ${tenant.city}`}
                     </p>
                     <div className="mt-1.5 flex flex-wrap gap-1.5">
                       <Button size="sm" variant="outline" onClick={() => openSubscription(tenant)}>
@@ -963,6 +1431,13 @@ export default function Admin() {
                 >
                   <SlidersHorizontal className="size-4 text-gold" /> Adjust subscriptions
                 </button>
+                <button
+                  type="button"
+                  onClick={() => { resetFeedback(); setTab("commission"); }}
+                  className="flex items-center gap-2 rounded-lg border border-border px-3 py-2.5 text-left text-xs font-semibold transition hover:bg-muted"
+                >
+                  <BadgePercent className="size-4 text-gold" /> Commission invoices
+                </button>
                 <Link
                   to="/tenants"
                   className="flex items-center gap-2 rounded-lg border border-border px-3 py-2.5 text-xs font-semibold transition hover:bg-muted"
@@ -1001,15 +1476,18 @@ export default function Admin() {
                 <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
                 <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search workspaces…" className="w-full pl-8 sm:w-48" />
               </div>
-              <Select value={planFilter} onChange={(e) => setPlanFilter(e.target.value)} className="w-full sm:w-32">
+              <Select value={planFilter} onChange={(e) => setPlanFilter(e.target.value)} className="w-full sm:w-36">
                 <option value="all">All plans</option>
                 {PLAN_ORDER.map((planId) => (
                   <option key={planId} value={planId}>{planFor(planId, settings).name.replace("Stayora ", "")}</option>
                 ))}
+                <option value="commission">Pay as you sell</option>
               </Select>
-              <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="w-full sm:w-32">
-                {["all", "active", "trial", "free", "past_due", "suspended", "cancelled", "expired"].map((status) => (
-                  <option key={status} value={status}>{status === "all" ? "All statuses" : status.replace("_", " ")}</option>
+              <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="w-full sm:w-36">
+                {["all", "active", "trial", "free", "past_due", "suspended", "cancelled", "expired", "commission"].map((status) => (
+                  <option key={status} value={status}>
+                    {status === "all" ? "All statuses" : status === "commission" ? "Pay as you sell" : status.replace("_", " ")}
+                  </option>
                 ))}
               </Select>
               <Button variant="outline" size="sm" onClick={exportWorkspaces} className="w-full sm:w-auto">
@@ -1038,6 +1516,8 @@ export default function Admin() {
                   const sub = state.subscriptions[tenant.id] ?? subscriptionFor(tenant.id);
                   const usage = usageByTenant[tenant.id];
                   const users = listWorkspaceAccounts(tenant.id).length;
+                  const commission = modelOf(tenant.id) === "commission";
+                  const consent = state.consents[tenant.id];
                   return (
                     <tr key={tenant.id} className={tenant.id === currentTenant.id ? "bg-accent/30" : undefined}>
                       <td>
@@ -1052,10 +1532,25 @@ export default function Admin() {
                       <td className="text-xs tabular-nums">{users}</td>
                       <td className="text-xs tabular-nums">{usage?.rooms ?? totalRooms(tenant)}</td>
                       <td>
-                        <p className="text-xs font-medium">{planFor(sub.planId, settings).name.replace("Stayora ", "")}</p>
-                        <p className="text-[10px] text-muted-foreground">{sub.cycle} · {sub.status.replace("_", " ")}</p>
+                        {commission ? (
+                          <>
+                            <p className="text-xs font-medium">Pay as you sell</p>
+                            <p className="text-[10px] text-muted-foreground">
+                              {COMMISSION_RATE_PCT}% of rooms sold · {consent ? `consent ${shortDate(consent.consentedAt)}` : "consent missing"}
+                            </p>
+                          </>
+                        ) : (
+                          <>
+                            <p className="text-xs font-medium">{planFor(sub.planId, settings).name.replace("Stayora ", "")}</p>
+                            <p className="text-[10px] text-muted-foreground">{sub.cycle} · {sub.status.replace("_", " ")}</p>
+                          </>
+                        )}
                       </td>
-                      <td><StatusPill status={isDeactivated(tenant) ? "suspended" : sub.status} /></td>
+                      <td>
+                        <StatusPill
+                          status={isDeactivated(tenant) ? "suspended" : commission ? "commission" : sub.status}
+                        />
+                      </td>
                       <td className="text-xs text-muted-foreground">{shortDate(tenant.createdAt)}</td>
                       <td>
                         <div className="flex flex-wrap justify-end gap-1">
@@ -1106,6 +1601,7 @@ export default function Admin() {
             {filteredWorkspaces.map((tenant) => {
               const sub = state.subscriptions[tenant.id] ?? subscriptionFor(tenant.id);
               const usage = usageByTenant[tenant.id];
+              const commission = modelOf(tenant.id) === "commission";
               return (
                 <li key={tenant.id} className="px-3.5 py-3">
                   <div className="flex items-start justify-between gap-3">
@@ -1113,12 +1609,14 @@ export default function Admin() {
                       <p className="truncate text-sm font-semibold">{tenant.name}</p>
                       <p className="truncate text-[10px] text-muted-foreground">{tenant.ownerName} · {tenant.ownerEmail}</p>
                     </div>
-                    <StatusPill status={isDeactivated(tenant) ? "suspended" : sub.status} />
+                    <StatusPill status={isDeactivated(tenant) ? "suspended" : commission ? "commission" : sub.status} />
                   </div>
                   <div className="mt-2 grid grid-cols-3 gap-2 text-[10px]">
                     <div>
                       <p className="uppercase tracking-wide text-muted-foreground">Plan</p>
-                      <p className="mt-0.5 font-semibold">{planFor(sub.planId, settings).name.replace("Stayora ", "")}</p>
+                      <p className="mt-0.5 font-semibold">
+                        {commission ? `Pay as you sell · ${COMMISSION_RATE_PCT}%` : planFor(sub.planId, settings).name.replace("Stayora ", "")}
+                      </p>
                     </div>
                     <div>
                       <p className="uppercase tracking-wide text-muted-foreground">Users</p>
@@ -1192,7 +1690,7 @@ export default function Admin() {
 
           <SectionCard
             title="Subscriptions"
-            subtitle="Change a plan, adjust the access date or pause a hotel — no code needed."
+            subtitle="Change a plan, adjust the access date or pause a hotel. Hotels on pay as you sell are invoiced from the Pay as you sell tab."
             bodyClassName="p-0"
             action={
               <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
@@ -1211,6 +1709,7 @@ export default function Admin() {
                   className="w-full sm:w-40"
                 >
                   <option value="all">All statuses</option>
+                  <option value="commission">Pay as you sell</option>
                   {subscriptionStatuses.map((status) => (
                     <option key={status.value} value={status.value}>{status.label}</option>
                   ))}
@@ -1235,22 +1734,43 @@ export default function Admin() {
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredSubscriptions.map(({ tenant, sub }) => {
+                  {filteredSubscriptions.map(({ tenant, sub, model }) => {
                     const plan = planFor(sub.planId, settings);
                     const monthly = sub.cycle === "yearly" ? plan.yearly / 12 : plan.monthly;
+                    const commission = model === "commission";
+                    const consent = state.consents[tenant.id];
                     return (
                       <tr key={tenant.id} className={tenant.id === currentTenant.id ? "bg-accent/30" : undefined}>
                         <td>
                           <p className="text-xs font-semibold">{tenant.name}</p>
                           <p className="text-[10px] text-muted-foreground">{tenant.ownerEmail}</p>
                         </td>
-                        <td className="text-xs">{plan.name.replace("Stayora ", "")}</td>
-                        <td className="text-xs capitalize">
-                          {sub.cycle} · auto-renew {sub.autoRenew ? "on" : "off"}
+                        <td className="text-xs">
+                          {commission ? (
+                            <>
+                              <p className="font-medium">Pay as you sell</p>
+                              <p className="text-[10px] text-muted-foreground">{COMMISSION_RATE_PCT}% of rooms sold</p>
+                            </>
+                          ) : (
+                            plan.name.replace("Stayora ", "")
+                          )}
                         </td>
-                        <td><StatusPill status={sub.status} /></td>
-                        <td className="text-xs text-muted-foreground">{shortDate(sub.expiresAt)}</td>
-                        <td className="text-xs tabular-nums">{plan.monthly === 0 ? "—" : usd(monthly)}</td>
+                        <td className="text-xs capitalize">
+                          {commission
+                            ? `commission monthly · ${consent ? `consent ${shortDate(consent.consentedAt)}` : "consent missing"}`
+                            : `${sub.cycle} · auto-renew ${sub.autoRenew ? "on" : "off"}`}
+                        </td>
+                        <td>
+                          <StatusPill
+                            status={isDeactivated(tenant) ? "suspended" : commission ? "commission" : sub.status}
+                          />
+                        </td>
+                        <td className="text-xs text-muted-foreground">
+                          {commission ? "No subscription" : shortDate(sub.expiresAt)}
+                        </td>
+                        <td className="text-xs tabular-nums">
+                          {commission ? `${COMMISSION_RATE_PCT}% of sales` : plan.monthly === 0 ? "—" : usd(monthly)}
+                        </td>
                         <td>
                           <div className="flex flex-wrap justify-end gap-1">
                             <Button size="sm" variant="outline" onClick={() => openSubscription(tenant)}>
@@ -1285,27 +1805,30 @@ export default function Admin() {
             </div>
 
             <ul className="divide-y divide-border md:hidden">
-              {filteredSubscriptions.map(({ tenant, sub }) => {
+              {filteredSubscriptions.map(({ tenant, sub, model }) => {
                 const plan = planFor(sub.planId, settings);
+                const commission = model === "commission";
                 return (
                   <li key={tenant.id} className="px-3.5 py-3">
                     <div className="flex items-start justify-between gap-3">
                       <div className="min-w-0">
                         <p className="truncate text-sm font-semibold">{tenant.name}</p>
                         <p className="truncate text-[10px] text-muted-foreground">
-                          {plan.name.replace("Stayora ", "")} · {sub.cycle}
+                          {commission ? `Pay as you sell · ${COMMISSION_RATE_PCT}% of rooms sold` : `${plan.name.replace("Stayora ", "")} · ${sub.cycle}`}
                         </p>
                       </div>
-                      <StatusPill status={sub.status} />
+                      <StatusPill
+                        status={isDeactivated(tenant) ? "suspended" : commission ? "commission" : sub.status}
+                      />
                     </div>
                     <div className="mt-2 grid grid-cols-2 gap-2 text-[10px]">
                       <div>
                         <p className="uppercase tracking-wide text-muted-foreground">Access ends</p>
-                        <p className="mt-0.5 font-semibold">{shortDate(sub.expiresAt)}</p>
+                        <p className="mt-0.5 font-semibold">{commission ? "No subscription" : shortDate(sub.expiresAt)}</p>
                       </div>
                       <div>
                         <p className="uppercase tracking-wide text-muted-foreground">Auto-renew</p>
-                        <p className="mt-0.5 font-semibold">{sub.autoRenew ? "On" : "Off"}</p>
+                        <p className="mt-0.5 font-semibold">{commission ? "N/A — commission" : sub.autoRenew ? "On" : "Off"}</p>
                       </div>
                     </div>
                     <div className="mt-2 flex flex-wrap gap-1.5">
@@ -1334,6 +1857,386 @@ export default function Admin() {
                 </li>
               )}
             </ul>
+          </SectionCard>
+        </div>
+      )}
+
+      {tab === "commission" && (
+        <div className="mt-4 space-y-4">
+          <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
+            <StatCard
+              label="On pay as you sell"
+              value={String(commissionHotels.length)}
+              hint={`of ${tenants.length} registered hotel${tenants.length === 1 ? "" : "s"} · ${COMMISSION_RATE_PCT}% of rooms sold`}
+              icon={HandCoins}
+              tone="noir"
+            />
+            <StatCard
+              label={`Commission · ${periodLabel(commissionPeriod)}`}
+              value={commissionStats.projectedLabel}
+              hint={`${commissionStats.roomsSold} room-nights sold · ${compactTotals(commissionStats.roomRevenueTotals, "no room revenue")} room revenue`}
+              icon={BadgePercent}
+              tone="green"
+            />
+            <StatCard
+              label="Invoiced (all time)"
+              value={compactTotals(commissionStats.invoicedTotals, "—")}
+              hint={`${commissionStats.invoicedCount} invoice${commissionStats.invoicedCount === 1 ? "" : "s"} raised · ${commissionStats.draftCount} draft`}
+              icon={FileText}
+            />
+            <StatCard
+              label="Outstanding"
+              value={compactTotals(commissionStats.outstandingTotals, "—")}
+              hint={`${commissionStats.outstandingCount} open · ${commissionStats.overdueCount} overdue · ${compactTotals(commissionStats.collectedTotals, "none")} collected`}
+              icon={Wallet}
+              tone={commissionStats.overdueCount > 0 ? "red" : commissionStats.outstandingCount > 0 ? "amber" : "default"}
+            />
+          </div>
+
+          <SectionCard
+            title={`Registered hotels & rooms sold · ${periodLabel(commissionPeriod)}`}
+            subtitle={`Every hotel on Stayora, the rooms it sold (room-nights) and the ${COMMISSION_RATE_PCT}% commission due. Subscription hotels are listed for comparison and are not commission-billed.`}
+            bodyClassName="p-0"
+            action={
+              <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+                <div className="relative min-w-0 flex-1 sm:flex-none">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder="Search hotels…"
+                    className="w-full pl-8 sm:w-44"
+                  />
+                </div>
+                <Select
+                  value={modelFilter}
+                  onChange={(e) => setModelFilter(e.target.value)}
+                  className="w-full sm:w-40"
+                >
+                  <option value="all">All billing models</option>
+                  <option value="commission">Pay as you sell</option>
+                  <option value="subscription">Subscription</option>
+                </Select>
+                <div className="flex items-center gap-1">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setCommissionPeriod((period) => shiftPeriod(period, -1))}
+                    title="Previous month"
+                    aria-label="Previous month"
+                  >
+                    <ChevronLeft className="size-4" />
+                  </Button>
+                  <Input
+                    type="month"
+                    value={normalizePeriod(commissionPeriod)}
+                    onChange={(e) => setCommissionPeriod(normalizePeriod(e.target.value))}
+                    className="w-[142px]"
+                    aria-label="Commission month"
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setCommissionPeriod((period) => shiftPeriod(period, 1))}
+                    title="Next month"
+                    aria-label="Next month"
+                  >
+                    <ChevronRight className="size-4" />
+                  </Button>
+                </div>
+                {normalizePeriod(commissionPeriod) !== currentPeriod() && (
+                  <Button size="sm" variant="ghost" onClick={() => setCommissionPeriod(currentPeriod())}>
+                    This month
+                  </Button>
+                )}
+                <Button variant="outline" size="sm" onClick={exportCommission}>
+                  <Download className="size-4" /> Export
+                </Button>
+              </div>
+            }
+          >
+            <div className="hidden overflow-x-auto md:block">
+              <table className="table-base min-w-[1000px]">
+                <thead>
+                  <tr>
+                    <th>Hotel</th>
+                    <th>Billing model</th>
+                    <th className="text-right">Rooms sold</th>
+                    <th className="text-right">Room revenue</th>
+                    <th className="text-right">Commission ({COMMISSION_RATE_PCT}%)</th>
+                    <th>Invoice</th>
+                    <th className="text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredCommissionRows.map(({ tenant, model, usage, consent, invoice }) => {
+                    const commission = model === "commission";
+                    const invoiceStatus = invoice ? commissionStatusOf(invoice) : null;
+                    return (
+                      <tr key={tenant.id} className={tenant.id === currentTenant.id ? "bg-accent/30" : undefined}>
+                        <td>
+                          <p className="text-xs font-semibold">{tenant.name}</p>
+                          <p className="text-[10px] text-muted-foreground">
+                            {tenant.city}, {tenant.country} · {tenant.ownerEmail}
+                          </p>
+                        </td>
+                        <td>
+                          {commission ? (
+                            <div>
+                              <StatusPill status="commission" />
+                              <p className="mt-1 text-[10px] text-muted-foreground">
+                                {consent
+                                  ? `Consent ${shortDate(consent.consentedAt)} · ${consent.ratePct}% · ${consent.acceptedBy}`
+                                  : "Consent record missing"}
+                              </p>
+                            </div>
+                          ) : (
+                            <div>
+                              <p className="text-xs font-medium">
+                                {planFor(
+                                  state.subscriptions[tenant.id]?.planId ?? subscriptionFor(tenant.id).planId,
+                                  settings,
+                                ).name.replace("Stayora ", "")}
+                              </p>
+                              <p className="text-[10px] text-muted-foreground">Subscription only</p>
+                            </div>
+                          )}
+                        </td>
+                        <td className="text-right">
+                          <p className="text-xs font-semibold tabular-nums">
+                            {usage.roomsSold}
+                            <span className="text-[10px] font-normal text-muted-foreground"> nights</span>
+                          </p>
+                          <p className="text-[10px] text-muted-foreground">
+                            {usage.reservations} booking{usage.reservations === 1 ? "" : "s"}
+                          </p>
+                        </td>
+                        <td className="text-right">
+                          <p className="text-xs tabular-nums">{formatMoney(usage.roomRevenue, tenant.currency)}</p>
+                          <p className="text-[10px] text-muted-foreground">{tenant.currency}</p>
+                        </td>
+                        <td className="text-right">
+                          {commission ? (
+                            <>
+                              <p className="text-xs font-semibold tabular-nums text-[#0f766e]">
+                                {formatMoney(usage.commission, tenant.currency, 2)}
+                              </p>
+                              <p className="text-[10px] text-muted-foreground">
+                                {COMMISSION_RATE_PCT}% of room revenue
+                              </p>
+                            </>
+                          ) : (
+                            <>
+                              <p className="text-xs tabular-nums text-muted-foreground">—</p>
+                              <p className="text-[10px] text-muted-foreground">Not billed</p>
+                            </>
+                          )}
+                        </td>
+                        <td>
+                          {invoice ? (
+                            <>
+                              <StatusPill status={invoiceStatus ?? invoice.status} />
+                              <p className="mt-1 text-[10px] text-muted-foreground">{invoice.number}</p>
+                              {invoice.dueAt && (
+                                <p className="text-[10px] text-muted-foreground">Due {shortDate(invoice.dueAt)}</p>
+                              )}
+                            </>
+                          ) : (
+                            <span className="text-[10px] text-muted-foreground">
+                              {commission ? (usage.roomsSold > 0 ? "Not invoiced yet" : "No sales in period") : "—"}
+                            </span>
+                          )}
+                        </td>
+                        <td>
+                          <div className="flex flex-wrap justify-end gap-1">
+                            {commission ? (
+                              invoice ? (
+                                <Button size="sm" variant="outline" onClick={() => openExistingInvoice(invoice)}>
+                                  {invoice.status === "draft" ? (
+                                    <>
+                                      <Send className="size-3.5" /> Send invoice
+                                    </>
+                                  ) : (
+                                    <>
+                                      <FileText className="size-3.5" /> View invoice
+                                    </>
+                                  )}
+                                </Button>
+                              ) : (
+                                <Button
+                                  size="sm"
+                                  disabled={usage.roomsSold <= 0}
+                                  title={usage.roomsSold <= 0 ? "No rooms sold in this period" : undefined}
+                                  onClick={() => openCreateInvoice(tenant, usage.period)}
+                                >
+                                  <FileText className="size-3.5" /> Generate invoice
+                                </Button>
+                              )
+                            ) : (
+                              <span className="text-[10px] text-muted-foreground">Not commission-billed</span>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {filteredCommissionRows.length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="py-10 text-center text-sm text-muted-foreground">
+                        No hotels match these filters.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            <ul className="divide-y divide-border md:hidden">
+              {filteredCommissionRows.map(({ tenant, model, usage, consent, invoice }) => {
+                const commission = model === "commission";
+                return (
+                  <li key={tenant.id} className="px-3.5 py-3">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-semibold">{tenant.name}</p>
+                        <p className="truncate text-[10px] text-muted-foreground">
+                          {tenant.city}, {tenant.country} · {tenant.ownerEmail}
+                        </p>
+                      </div>
+                      <StatusPill status={commission ? (invoice ? commissionStatusOf(invoice) : "commission") : (state.subscriptions[tenant.id] ?? subscriptionFor(tenant.id)).status} />
+                    </div>
+                    <div className="mt-2 grid grid-cols-3 gap-2 text-[10px]">
+                      <div>
+                        <p className="uppercase tracking-wide text-muted-foreground">Rooms sold</p>
+                        <p className="mt-0.5 font-semibold">{usage.roomsSold} nights</p>
+                        <p className="text-muted-foreground">{usage.reservations} booking{usage.reservations === 1 ? "" : "s"}</p>
+                      </div>
+                      <div>
+                        <p className="uppercase tracking-wide text-muted-foreground">Room revenue</p>
+                        <p className="mt-0.5 font-semibold">{formatMoney(usage.roomRevenue, tenant.currency)}</p>
+                        <p className="text-muted-foreground">{tenant.currency}</p>
+                      </div>
+                      <div>
+                        <p className="uppercase tracking-wide text-muted-foreground">Commission ({COMMISSION_RATE_PCT}%)</p>
+                        <p className="mt-0.5 font-semibold text-[#0f766e]">
+                          {commission ? formatMoney(usage.commission, tenant.currency, 2) : "—"}
+                        </p>
+                        <p className="text-muted-foreground">{commission ? "commission due" : "subscription"}</p>
+                      </div>
+                    </div>
+                    {commission && (
+                      <p className="mt-2 text-[10px] text-muted-foreground">
+                        {consent ? `Consent ${shortDate(consent.consentedAt)} · ${consent.ratePct}% · ${consent.acceptedBy}` : "Consent record missing"}
+                        {invoice ? ` · Invoice ${invoice.number}` : ""}
+                      </p>
+                    )}
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {commission ? (
+                        invoice ? (
+                          <Button size="sm" variant="outline" onClick={() => openExistingInvoice(invoice)}>
+                            <FileText className="size-3.5" /> {invoice.status === "draft" ? "Send invoice" : "View invoice"}
+                          </Button>
+                        ) : (
+                          <Button size="sm" disabled={usage.roomsSold <= 0} onClick={() => openCreateInvoice(tenant, usage.period)}>
+                            <FileText className="size-3.5" /> Generate invoice
+                          </Button>
+                        )
+                      ) : (
+                        <span className="text-[10px] text-muted-foreground">Not commission-billed — subscription hotel.</span>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+              {filteredCommissionRows.length === 0 && (
+                <li className="px-4 py-10 text-center text-sm text-muted-foreground">No hotels match these filters.</li>
+              )}
+            </ul>
+          </SectionCard>
+
+          <SectionCard
+            title="Commission invoices"
+            subtitle="Every invoice raised to hotels on pay as you sell. Open an invoice to send it, mark it paid or overdue, or void it."
+            bodyClassName="p-0"
+            action={
+              <Button variant="outline" size="sm" onClick={exportCommissionInvoices}>
+                <Download className="size-4" /> Export invoices
+              </Button>
+            }
+          >
+            <div className="overflow-x-auto">
+              <table className="table-base min-w-[980px]">
+                <thead>
+                  <tr>
+                    <th>Invoice</th>
+                    <th>Hotel</th>
+                    <th>Period</th>
+                    <th className="text-right">Rooms sold</th>
+                    <th className="text-right">Room revenue</th>
+                    <th className="text-right">Commission</th>
+                    <th>Status</th>
+                    <th>Sent / due</th>
+                    <th className="text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {invoiceLedger.map(({ invoice, status }) => {
+                    const hotel = tenants.find((entry) => entry.id === invoice.hotelId);
+                    return (
+                      <tr key={invoice.id}>
+                        <td className="text-xs font-semibold">{invoice.number}</td>
+                        <td>
+                          <p className="text-xs font-medium">{hotel?.name ?? invoice.hotelId}</p>
+                          <p className="text-[10px] text-muted-foreground">{hotel?.ownerEmail ?? ""}</p>
+                        </td>
+                        <td className="text-xs">{periodLabel(invoice.period)}</td>
+                        <td className="text-right text-xs tabular-nums">{invoice.roomsSold} nights</td>
+                        <td className="text-right text-xs tabular-nums">{formatMoney(invoice.roomRevenue, invoice.currency)}</td>
+                        <td className="text-right text-xs font-semibold tabular-nums">
+                          {formatMoney(invoice.commission, invoice.currency, 2)}
+                          <span className="block text-[10px] font-normal text-muted-foreground">{invoice.ratePct}%</span>
+                        </td>
+                        <td><StatusPill status={status} /></td>
+                        <td className="text-[10px] text-muted-foreground">
+                          {invoice.sentAt ? (
+                            <>
+                              <span className="block text-xs text-foreground">Sent {shortDate(invoice.sentAt)}</span>
+                              <span className="block">{invoice.sentTo}</span>
+                              {invoice.dueAt && <span className="block">Due {shortDate(invoice.dueAt)}</span>}
+                              {invoice.paidAt && <span className="block text-emerald-700">Paid {shortDate(invoice.paidAt)}</span>}
+                            </>
+                          ) : (
+                            `Created ${shortDate(invoice.createdAt)} · not sent`
+                          )}
+                        </td>
+                        <td>
+                          <div className="flex justify-end">
+                            <Button size="sm" variant="outline" onClick={() => openExistingInvoice(invoice)}>
+                              {status === "draft" ? (
+                                <>
+                                  <Send className="size-3.5" /> Send / view
+                                </>
+                              ) : (
+                                <>
+                                  <FileText className="size-3.5" /> Open
+                                </>
+                              )}
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {invoiceLedger.length === 0 && (
+                    <tr>
+                      <td colSpan={9} className="py-10 text-center text-sm text-muted-foreground">
+                        No commission invoices yet. Pick a month above and generate one from a hotel's rooms sold.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
           </SectionCard>
         </div>
       )}
@@ -1747,6 +2650,332 @@ export default function Admin() {
         })()}
       </Modal>
 
+      {/* ------------------------------------------- commission invoice modal */}
+
+      <Modal
+        open={!!invoiceModal}
+        onClose={() => setInvoiceModal(null)}
+        title={invoiceRecord ? `Commission invoice ${invoiceRecord.number}` : "Generate commission invoice"}
+        description={
+          invoiceModalTenant
+            ? `${invoiceModalTenant.name} · ${periodLabel(invoicePeriod)} · ${COMMISSION_RATE_PCT}% of rooms sold`
+            : undefined
+        }
+        width="lg"
+        footer={
+          invoiceRecord ? (
+            <>
+              <Button variant="ghost" onClick={() => setInvoiceModal(null)}>Close</Button>
+              <Button
+                variant="outline"
+                onClick={() =>
+                  downloadCsv(
+                    `${invoiceRecord.number}.csv`,
+                    commissionInvoiceCsvRows(
+                      invoiceRecord,
+                      invoiceModalTenant?.name ?? invoiceRecord.hotelId,
+                      invoiceRecord.hotelId,
+                    ),
+                  )
+                }
+              >
+                <Download className="size-4" /> Download CSV
+              </Button>
+              {invoiceRecordStatus === "draft" && (
+                <>
+                  <Button variant="outline" className="text-rose-600" onClick={voidInvoice}>
+                    <Ban className="size-4" /> Void
+                  </Button>
+                  <Button onClick={sendInvoiceFromModal}>
+                    <Send className="size-4" /> Send invoice
+                  </Button>
+                </>
+              )}
+              {invoiceRecordStatus === "sent" && (
+                <>
+                  <Button variant="outline" className="text-rose-600" onClick={voidInvoice}>
+                    <Ban className="size-4" /> Void
+                  </Button>
+                  <Button variant="outline" onClick={markInvoiceOverdue}>
+                    <AlertTriangle className="size-4" /> Mark overdue
+                  </Button>
+                  <Button onClick={markInvoicePaid}>
+                    <CheckCircle2 className="size-4" /> Mark as paid
+                  </Button>
+                </>
+              )}
+              {invoiceRecordStatus === "overdue" && (
+                <>
+                  <Button variant="outline" className="text-rose-600" onClick={voidInvoice}>
+                    <Ban className="size-4" /> Void
+                  </Button>
+                  <Button onClick={markInvoicePaid}>
+                    <CheckCircle2 className="size-4" /> Mark as paid
+                  </Button>
+                </>
+              )}
+            </>
+          ) : (
+            <>
+              <Button variant="ghost" onClick={() => setInvoiceModal(null)}>Cancel</Button>
+              <Button
+                variant="outline"
+                disabled={!invoiceUsage || invoiceUsage.roomsSold <= 0}
+                onClick={() => createInvoiceFromModal(false)}
+              >
+                <FileText className="size-4" /> Save draft
+              </Button>
+              <Button
+                disabled={!invoiceUsage || invoiceUsage.roomsSold <= 0}
+                onClick={() => createInvoiceFromModal(true)}
+              >
+                <Send className="size-4" /> Create &amp; send invoice
+              </Button>
+            </>
+          )
+        }
+      >
+        <div className="space-y-4">
+          {invoiceError && (
+            <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">{invoiceError}</div>
+          )}
+
+          {invoiceRecord ? (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusPill status={invoiceRecordStatus ?? invoiceRecord.status} />
+                  <span className="text-xs text-muted-foreground">
+                    {invoiceRecord.sentTo
+                      ? `Billed to ${invoiceRecord.sentTo}`
+                      : `Owner ${invoiceModalTenant?.ownerEmail ?? "—"}`}
+                  </span>
+                </div>
+                <span className="text-[10px] text-muted-foreground">
+                  Created by {invoiceRecord.createdBy} · {prettyDate(invoiceRecord.createdAt)}
+                </span>
+              </div>
+
+              <div className="rounded-lg border border-border">
+                <div className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
+                  <span className="text-muted-foreground">Period</span>
+                  <span className="font-medium">
+                    {prettyDate(invoiceRecord.periodStart)} – {prettyDate(invoiceRecord.periodEnd)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-3 border-t border-border px-3 py-2 text-xs">
+                  <span className="text-muted-foreground">Rooms sold</span>
+                  <span className="font-medium tabular-nums">
+                    {invoiceRecord.roomsSold} room-nights · {invoiceRecord.reservations} booking
+                    {invoiceRecord.reservations === 1 ? "" : "s"}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-3 border-t border-border px-3 py-2 text-xs">
+                  <span className="text-muted-foreground">Room revenue</span>
+                  <span className="font-medium tabular-nums">
+                    {formatMoney(invoiceRecord.roomRevenue, invoiceRecord.currency, 2)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-3 border-t border-border bg-[#0f766e]/5 px-3 py-2.5">
+                  <span className="text-xs font-semibold">Stayora commission ({invoiceRecord.ratePct}%)</span>
+                  <span className="font-display text-lg font-semibold tabular-nums text-[#0f766e]">
+                    {formatMoney(invoiceRecord.commission, invoiceRecord.currency, 2)}
+                  </span>
+                </div>
+              </div>
+
+              {(invoiceRecord.sentAt || invoiceRecord.dueAt || invoiceRecord.paidAt || invoiceRecord.reference || invoiceRecord.notes) && (
+                <dl className="grid gap-x-4 gap-y-2 rounded-lg border border-border bg-muted/20 px-3 py-2.5 text-xs sm:grid-cols-2">
+                  {invoiceRecord.sentAt && (
+                    <div>
+                      <dt className="text-[10px] uppercase tracking-wide text-muted-foreground">Sent</dt>
+                      <dd className="font-medium">{prettyDate(invoiceRecord.sentAt)}</dd>
+                    </div>
+                  )}
+                  {invoiceRecord.dueAt && (
+                    <div>
+                      <dt className="text-[10px] uppercase tracking-wide text-muted-foreground">Due</dt>
+                      <dd className="font-medium">{prettyDate(invoiceRecord.dueAt)}</dd>
+                    </div>
+                  )}
+                  {invoiceRecord.paidAt && (
+                    <div>
+                      <dt className="text-[10px] uppercase tracking-wide text-muted-foreground">Paid</dt>
+                      <dd className="font-medium text-emerald-700">{prettyDate(invoiceRecord.paidAt)}</dd>
+                    </div>
+                  )}
+                  {invoiceRecord.reference && (
+                    <div>
+                      <dt className="text-[10px] uppercase tracking-wide text-muted-foreground">Payment reference</dt>
+                      <dd className="font-medium">{invoiceRecord.reference}</dd>
+                    </div>
+                  )}
+                  {invoiceRecord.notes && (
+                    <div className="sm:col-span-2">
+                      <dt className="text-[10px] uppercase tracking-wide text-muted-foreground">Notes</dt>
+                      <dd className="font-medium">{invoiceRecord.notes}</dd>
+                    </div>
+                  )}
+                </dl>
+              )}
+
+              {invoiceRecordStatus === "draft" && (
+                <>
+                  <Field
+                    label="Send invoice to"
+                    hint="The hotel receives an in-app notification and the invoice appears on its billing page with 14-day payment terms."
+                  >
+                    <Input
+                      type="email"
+                      value={invoiceSendTo}
+                      onChange={(event) => setInvoiceSendTo(event.target.value)}
+                      placeholder="owner@hotel.com"
+                    />
+                  </Field>
+                  {invoiceConsent && (
+                    <p className="text-[10px] text-muted-foreground">
+                      Consent on record: “{commissionConsentStatement(invoiceConsent.ratePct)}” — accepted by{" "}
+                      {invoiceConsent.acceptedBy} on {prettyDate(invoiceConsent.consentedAt)}.
+                    </p>
+                  )}
+                </>
+              )}
+
+              {(invoiceRecordStatus === "sent" || invoiceRecordStatus === "overdue") && (
+                <>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <Field label="Payment reference (optional)" hint="Recorded when you mark this invoice paid.">
+                      <Input
+                        value={invoiceReference}
+                        onChange={(event) => setInvoiceReference(event.target.value)}
+                        placeholder="e.g. TRF-88213"
+                      />
+                    </Field>
+                    <Field label="Resend to" hint="Send the invoice notice again to this email.">
+                      <div className="flex gap-2">
+                        <Input
+                          type="email"
+                          value={invoiceSendTo}
+                          onChange={(event) => setInvoiceSendTo(event.target.value)}
+                          placeholder="owner@hotel.com"
+                        />
+                        <Button variant="outline" onClick={sendInvoiceFromModal}>
+                          <Send className="size-4" /> Resend
+                        </Button>
+                      </div>
+                    </Field>
+                  </div>
+                  {invoiceRecordStatus === "overdue" && (
+                    <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-[11px] text-rose-800">
+                      <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                      <span>
+                        This invoice is overdue{invoiceRecord.dueAt ? ` (was due ${prettyDate(invoiceRecord.dueAt)})` : ""}. The
+                        hotel sees the overdue status and reminder on its billing page.
+                      </span>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {invoiceRecordStatus === "paid" && (
+                <div className="flex items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] text-emerald-800">
+                  <CheckCircle2 className="mt-0.5 size-3.5 shrink-0" />
+                  <span>
+                    Paid{invoiceRecord.paidAt ? ` on ${prettyDate(invoiceRecord.paidAt)}` : ""}
+                    {invoiceRecord.reference ? ` · reference ${invoiceRecord.reference}` : ""}. The hotel has been notified.
+                  </span>
+                </div>
+              )}
+
+              {invoiceRecordStatus === "void" && (
+                <div className="flex items-start gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2 text-[11px] text-muted-foreground">
+                  <Ban className="mt-0.5 size-3.5 shrink-0" />
+                  <span>
+                    This invoice was voided and will not be collected. Close this window and generate a new invoice for{" "}
+                    {periodLabel(invoiceRecord.period)} from the hotels table if needed.
+                  </span>
+                </div>
+              )}
+            </>
+          ) : invoiceUsage ? (
+            <>
+              <div className="grid gap-3 sm:grid-cols-3">
+                <div className="rounded-lg border border-border bg-muted/20 px-3 py-3">
+                  <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">Rooms sold</p>
+                  <p className="mt-1 font-display text-2xl font-semibold leading-none">{invoiceUsage.roomsSold}</p>
+                  <p className="mt-1 text-[10px] text-muted-foreground">
+                    room-nights · {invoiceUsage.reservations} booking{invoiceUsage.reservations === 1 ? "" : "s"}
+                  </p>
+                </div>
+                <div className="rounded-lg border border-border bg-muted/20 px-3 py-3">
+                  <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">Room revenue</p>
+                  <p className="mt-1 font-display text-2xl font-semibold leading-none">
+                    {formatMoney(invoiceUsage.roomRevenue, invoiceCurrency)}
+                  </p>
+                  <p className="mt-1 text-[10px] text-muted-foreground">Room charges only · excl. taxes &amp; extras</p>
+                </div>
+                <div className="rounded-lg border border-[#0f766e]/30 bg-[#0f766e]/5 px-3 py-3">
+                  <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-[#0f766e]">
+                    Commission ({COMMISSION_RATE_PCT}%)
+                  </p>
+                  <p className="mt-1 font-display text-2xl font-semibold leading-none text-[#0f766e]">
+                    {formatMoney(invoiceUsage.commission, invoiceCurrency, 2)}
+                  </p>
+                  <p className="mt-1 text-[10px] text-muted-foreground">Invoice total in {invoiceCurrency}</p>
+                </div>
+              </div>
+
+              {invoiceUsage.roomsSold <= 0 && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                  No rooms were sold by {invoiceModalTenant?.name ?? "this hotel"} in {periodLabel(invoiceUsage.period)} — there is
+                  no commission to invoice for this month.
+                </div>
+              )}
+
+              <div className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+                Commission = {COMMISSION_RATE_PCT}% × {formatMoney(invoiceUsage.roomRevenue, invoiceCurrency, 2)} room revenue ={" "}
+                <span className="font-semibold text-foreground">
+                  {formatMoney(invoiceUsage.commission, invoiceCurrency, 2)}
+                </span>
+                . Every night of a non-cancelled stay in the month is counted once. Taxes and extras are excluded.
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label="Send to" hint="Defaults to the hotel owner's email.">
+                  <Input
+                    type="email"
+                    value={invoiceSendTo}
+                    onChange={(event) => setInvoiceSendTo(event.target.value)}
+                    placeholder="owner@hotel.com"
+                  />
+                </Field>
+                <Field label="Notes (optional)" hint="Stored on the invoice, e.g. a PO number.">
+                  <Input
+                    value={invoiceNotes}
+                    onChange={(event) => setInvoiceNotes(event.target.value)}
+                    placeholder="e.g. PO-2041"
+                  />
+                </Field>
+              </div>
+
+              <div className="flex items-start gap-2 rounded-lg border border-[#0f766e]/25 bg-[#0f766e]/5 px-3 py-2 text-[11px] text-[#0f766e]">
+                <ShieldCheck className="mt-0.5 size-3.5 shrink-0" />
+                <span>
+                  {invoiceConsent
+                    ? `Consent on record: “${commissionConsentStatement(invoiceConsent.ratePct)}” — accepted by ${invoiceConsent.acceptedBy} (${invoiceConsent.acceptedByEmail}) on ${prettyDate(invoiceConsent.consentedAt)} · version ${invoiceConsent.version}.`
+                    : "No consent record found for this hotel. Confirm consent before sending a commission invoice."}
+                </span>
+              </div>
+
+              <p className="text-[10px] text-muted-foreground">
+                “Save draft” stores the invoice without notifying the hotel. “Create &amp; send invoice” raises it, sends it to
+                the hotel and notifies the owner — payment is due in 14 days.
+              </p>
+            </>
+          ) : null}
+        </div>
+      </Modal>
+
       {/* -------------------------------------------------- subscription modal */}
 
       <Modal
@@ -1765,6 +2994,15 @@ export default function Admin() {
         }
       >
         <div className="space-y-4">
+          {subTargetId && modelOf(subTargetId) === "commission" && (
+            <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-[11px] text-amber-900">
+              <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+              <span>
+                This workspace is on <strong>pay as you sell ({COMMISSION_RATE_PCT}% of rooms sold monthly)</strong>. Saving a
+                plan here switches it to subscription billing from today; commission invoices already issued stay payable.
+              </span>
+            </div>
+          )}
           <div className="grid gap-3 sm:grid-cols-2">
             <Field label="Plan">
               <Select

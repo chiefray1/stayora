@@ -216,6 +216,7 @@ const statusTones: Record<string, string> = {
   trial: "bg-violet-50 text-violet-700 border-violet-200",
   free: "bg-slate-100 text-slate-600 border-slate-200",
   past_due: "bg-amber-50 text-amber-700 border-amber-200",
+  commission: "bg-[#0f766e]/10 text-[#0f766e] border-[#0f766e]/30",
   renovation: "bg-orange-50 text-orange-700 border-orange-200",
 };
 

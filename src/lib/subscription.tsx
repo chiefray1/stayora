@@ -39,6 +39,31 @@ import {
   type SubscriptionStatus,
 } from "./plans";
 import { registerBillingSnapshot } from "./entitlements";
+import { pushWorkspaceNotification, readWorkspaceRoomSales } from "./admin";
+import {
+  COMMISSION_CONSENT_VERSION,
+  COMMISSION_PAYMENT_TERMS_DAYS,
+  COMMISSION_RATE_PCT,
+  commissionInvoiceNumber,
+  computeCommission,
+  computeRoomSales,
+  formatMoney,
+  periodBounds,
+  periodLabel,
+  reconcileCommissionInvoices,
+  type BillingModel,
+  type CommissionConsent,
+  type CommissionInvoice,
+  type CommissionUsage,
+} from "./commission";
+
+export type {
+  BillingModel,
+  CommissionConsent,
+  CommissionInvoice,
+  CommissionInvoiceStatus,
+  CommissionUsage,
+} from "./commission";
 
 /* ------------------------------------------------------------------ *
  * Schema
@@ -128,7 +153,14 @@ export type SubscriptionEventType =
   | "addon_added"
   | "addon_cancelled"
   | "settings_updated"
-  | "limit_reached";
+  | "limit_reached"
+  | "commission_enabled"
+  | "commission_disabled"
+  | "commission_invoice_created"
+  | "commission_invoice_sent"
+  | "commission_invoice_paid"
+  | "commission_invoice_overdue"
+  | "commission_invoice_void";
 
 export interface SubscriptionEvent {
   id: string;
@@ -139,6 +171,8 @@ export interface SubscriptionEvent {
   actor: string;
   source: "hotel" | "platform" | "system";
   amount?: number;
+  /** Currency for amounts raised in a hotel's local currency (commission invoices). */
+  currency?: string;
 }
 
 export interface PaymentMethod {
@@ -161,10 +195,15 @@ interface BillingState {
   events: SubscriptionEvent[];
   settings: PlanSettings;
   seededAt: string;
+  /** Billing model per workspace. Missing means "subscription". */
+  billingModels: Record<string, BillingModel>;
+  /** Commission (pay-as-you-sell) consent record per workspace. */
+  consents: Record<string, CommissionConsent>;
+  commissionInvoices: CommissionInvoice[];
 }
 
 const STORAGE_KEY = "stayora.billing.v1";
-const DATA_VERSION = 2;
+const DATA_VERSION = 3;
 
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
@@ -197,6 +236,37 @@ const makeSubscription = (
   createdAt: startedAt,
   updatedAt: startedAt,
 });
+
+/**
+ * Seeded billing models: the small Zuri House Nairobi workspace showcases
+ * pay-as-you-sell, every other seeded workspace stays on a subscription.
+ */
+const SEEDED_COMMISSION_TENANTS = ["tnt-zuri-nairobi"];
+
+const seedBillingModels = (tenants: Tenant[]): Record<string, BillingModel> => {
+  const models: Record<string, BillingModel> = {};
+  tenants.forEach((tenant) => {
+    models[tenant.id] = SEEDED_COMMISSION_TENANTS.includes(tenant.id) ? "commission" : "subscription";
+  });
+  return models;
+};
+
+const seedConsents = (tenants: Tenant[]): Record<string, CommissionConsent> => {
+  const consents: Record<string, CommissionConsent> = {};
+  tenants
+    .filter((tenant) => SEEDED_COMMISSION_TENANTS.includes(tenant.id))
+    .forEach((tenant) => {
+      consents[tenant.id] = {
+        hotelId: tenant.id,
+        ratePct: COMMISSION_RATE_PCT,
+        consentedAt: new Date(Date.now() - 10 * 86_400_000).toISOString(),
+        acceptedBy: tenant.ownerName,
+        acceptedByEmail: tenant.ownerEmail,
+        version: COMMISSION_CONSENT_VERSION,
+      };
+    });
+  return consents;
+};
 
 const seedState = (tenants: Tenant[]): BillingState => {
   const settings = clone(DEFAULT_PLAN_SETTINGS);
@@ -313,6 +383,9 @@ const seedState = (tenants: Tenant[]): BillingState => {
     events: [],
     settings,
     seededAt: nowISO(),
+    billingModels: seedBillingModels(tenants),
+    consents: seedConsents(tenants),
+    commissionInvoices: [],
   };
 };
 
@@ -327,9 +400,13 @@ const readState = (tenants: Tenant[]): BillingState => {
         const missingAddOns = DEFAULT_PLAN_SETTINGS.addOns.filter(
           (addOn) => !storedAddOns.some((entry) => entry.id === addOn.id),
         );
+        const seeded = seedState(tenants);
         return {
-          ...seedState(tenants),
+          ...seeded,
           ...parsed,
+          billingModels: { ...seeded.billingModels, ...(parsed.billingModels ?? {}) },
+          consents: { ...seeded.consents, ...(parsed.consents ?? {}) },
+          commissionInvoices: Array.isArray(parsed.commissionInvoices) ? parsed.commissionInvoices : [],
           settings: {
             ...clone(DEFAULT_PLAN_SETTINGS),
             ...storedSettings,
@@ -343,6 +420,16 @@ const readState = (tenants: Tenant[]): BillingState => {
   }
   return seedState(tenants);
 };
+
+/** Pay-as-you-sell unlocks the complete Stayora suite, including the booking engine. */
+const commissionEntitlements = (settings: PlanSettings): Entitlements => {
+  const base = resolveEntitlements("professional", [], settings);
+  return {
+    ...base,
+    modules: Array.from(new Set([...base.modules, "booking"])),
+  };
+};
+
 
 /* ------------------------------------------------------------------ *
  * Context
@@ -401,6 +488,44 @@ export interface SubscriptionValue {
   invoiceById: (id: string) => BillingInvoice | undefined;
   /** Remove all billing records for a workspace that is being deleted. */
   removeWorkspaceBilling: (hotelId: string) => void;
+  /** Pay-as-you-sell (commission) billing ---------------------------------- */
+  /** Billing model of the current workspace. */
+  billingModel: BillingModel;
+  /** Consent record of the current workspace, if any. */
+  commissionConsent: CommissionConsent | null;
+  /** Commission rate charged on pay-as-you-sell room sales (3 = 3%). */
+  commissionRatePct: number;
+  /** Commission invoices issued to the current workspace (hotel-facing). */
+  commissionInvoices: CommissionInvoice[];
+  billingModelFor: (hotelId: string) => BillingModel;
+  consentFor: (hotelId: string) => CommissionConsent | null;
+  /** Live rooms-sold, room-revenue and 3% commission figures for a hotel and month. */
+  commissionUsageFor: (hotelId: string, period: string) => CommissionUsage;
+  /**
+   * Switch a workspace to pay-as-you-sell. Requires explicit consent — the
+   * caller must pass `accepted: true` once the hotel ticks the consent box.
+   */
+  switchToCommission: (
+    hotelId: string,
+    input: { accepted: boolean; acceptedByName: string; acceptedByEmail: string },
+  ) => { ok: boolean; error?: string };
+  /** Leave pay-as-you-sell and return to subscription billing. */
+  switchToSubscription: (hotelId: string) => void;
+  /**
+   * Admin: snapshot a month's room sales into a commission invoice draft.
+   * Pass `sendTo` to raise and send the invoice in one step.
+   */
+  createCommissionInvoice: (
+    hotelId: string,
+    period: string,
+    notes?: string,
+    sendTo?: string,
+  ) => CommissionInvoice | null;
+  /** Admin: send an invoice to the hotel (records sent date, due date and notifies the hotel). */
+  sendCommissionInvoice: (invoiceId: string, sentTo?: string) => CommissionInvoice | null;
+  markCommissionInvoicePaid: (invoiceId: string, reference?: string) => void;
+  markCommissionInvoiceOverdue: (invoiceId: string) => void;
+  voidCommissionInvoice: (invoiceId: string) => void;
 }
 
 const SubscriptionContext = createContext<SubscriptionValue | null>(null);
@@ -446,10 +571,19 @@ export function SubscriptionProvider({ children }: { children: ReactNode }) {
 
   const notify = useCallback(
     (hotelId: string, title: string, message: string, type: NotificationType = "system", link = "/subscription") => {
-      if (hotelId !== currentTenant.id) return;
-      addNotification({ type, title, message, audience: "all", link, actor: "Stayora Billing" });
+      if (hotelId === currentTenant.id) {
+        addNotification({ type, title, message, audience: "all", link, actor: "Stayora Billing" });
+      } else {
+        // The hotel's workspace is not loaded in this session — persist the
+        // notice into its database so it is there the next time it is opened.
+        pushWorkspaceNotification(
+          hotelId,
+          { type, title, message, link, actor: "Stayora Billing" },
+          tenants.find((item) => item.id === hotelId),
+        );
+      }
     },
-    [addNotification, currentTenant.id],
+    [addNotification, currentTenant.id, tenants],
   );
 
   const auditTenant = useCallback(
@@ -490,7 +624,58 @@ export function SubscriptionProvider({ children }: { children: ReactNode }) {
     return { ...base, status: effectiveStatus(base) };
   }, [subscriptionFor, currentTenant.id]);
 
-  const plan = useMemo(() => planFor(subscription.planId, state.settings), [subscription.planId, state.settings]);
+  const billingModelFor = useCallback(
+    (hotelId: string): BillingModel => stateRef.current.billingModels[hotelId] ?? "subscription",
+    [],
+  );
+
+  const consentFor = useCallback(
+    (hotelId: string): CommissionConsent | null => stateRef.current.consents[hotelId] ?? null,
+    [],
+  );
+
+  const billingModel: BillingModel = state.billingModels[currentTenant.id] ?? "subscription";
+  const isCommission = billingModel === "commission";
+  const commissionConsent = state.consents[currentTenant.id] ?? null;
+
+  const commissionInvoices = useMemo(
+    () =>
+      state.commissionInvoices.filter(
+        (invoice) =>
+          invoice.hotelId === currentTenant.id && invoice.status !== "draft" && invoice.status !== "void",
+      ),
+    [state.commissionInvoices, currentTenant.id],
+  );
+
+  const commissionUsageFor = useCallback(
+    (hotelId: string, period: string): CommissionUsage => {
+      const bounds = periodBounds(period);
+      const isCurrent = hotelId === currentTenant.id;
+      const sales = isCurrent
+        ? computeRoomSales(db.reservations, bounds.period)
+        : readWorkspaceRoomSales(
+            hotelId,
+            bounds.period,
+            tenants.find((item) => item.id === hotelId),
+          );
+      return {
+        period: bounds.period,
+        periodStart: bounds.start,
+        periodEnd: bounds.end,
+        roomsSold: sales.roomsSold,
+        reservations: sales.reservations,
+        roomRevenue: sales.roomRevenue,
+        ratePct: COMMISSION_RATE_PCT,
+        commission: computeCommission(sales.roomRevenue, COMMISSION_RATE_PCT),
+      };
+    },
+    [currentTenant.id, db.reservations, tenants],
+  );
+
+  const plan = useMemo(
+    () => planFor(isCommission ? "professional" : subscription.planId, state.settings),
+    [isCommission, subscription.planId, state.settings],
+  );
 
   const addOns = useMemo(
     () => state.addOns.filter((entry) => entry.hotelId === currentTenant.id),
@@ -532,20 +717,27 @@ export function SubscriptionProvider({ children }: { children: ReactNode }) {
 
   const monthlyTotal = useMemo(
     () =>
-      subscription.planId === "free"
-        ? addOnMonthlyTotal(addOnIds, state.settings)
-        : (subscription.cycle === "yearly"
-            ? Math.round((priceFor(subscription.planId, "yearly", state.settings) / 12) * 100) / 100
-            : priceFor(subscription.planId, "monthly", state.settings)) + addOnMonthlyTotal(addOnIds, state.settings),
-    [subscription.planId, subscription.cycle, addOnIds, state.settings],
+      isCommission
+        ? 0
+        : subscription.planId === "free"
+          ? addOnMonthlyTotal(addOnIds, state.settings)
+          : (subscription.cycle === "yearly"
+              ? Math.round((priceFor(subscription.planId, "yearly", state.settings) / 12) * 100) / 100
+              : priceFor(subscription.planId, "monthly", state.settings)) + addOnMonthlyTotal(addOnIds, state.settings),
+    [isCommission, subscription.planId, subscription.cycle, addOnIds, state.settings],
   );
 
-  const usable = isSubscriptionUsable(subscription.status) && subscription.status !== "suspended";
+  const usable = isCommission
+    ? subscription.status !== "suspended"
+    : isSubscriptionUsable(subscription.status) && subscription.status !== "suspended";
 
   /* Publish the authoritative snapshot for mutation-level guards. */
   const liveEntitlements = useMemo(
-    () => resolveEntitlements(subscription.planId, addOnIds, state.settings),
-    [subscription.planId, addOnIds, state.settings],
+    () =>
+      isCommission
+        ? commissionEntitlements(state.settings)
+        : resolveEntitlements(subscription.planId, addOnIds, state.settings),
+    [isCommission, subscription.planId, addOnIds, state.settings],
   );
 
   const liveUsage = useMemo(() => {
@@ -564,7 +756,7 @@ export function SubscriptionProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     registerBillingSnapshot({
       hotelId: currentTenant.id,
-      planId: subscription.planId,
+      planId: liveEntitlements.planId,
       status: subscription.status,
       usable,
       limits: liveEntitlements.limits,
@@ -573,7 +765,7 @@ export function SubscriptionProvider({ children }: { children: ReactNode }) {
       settings: state.settings,
     });
     return () => registerBillingSnapshot(null);
-  }, [currentTenant.id, subscription.planId, subscription.status, usable, liveEntitlements, liveUsage, state.settings]);
+  }, [currentTenant.id, liveEntitlements, subscription.status, usable, liveUsage, state.settings]);
 
   /* Lifecycle ------------------------------------------------------- */
 
@@ -581,7 +773,8 @@ export function SubscriptionProvider({ children }: { children: ReactNode }) {
     (hotelId: string, planId: PlanId, cycle: BillingCycle): BillingInvoice | null => {
       const previous = subscriptionFor(hotelId);
       const previousPlan = previous.planId;
-      if (previousPlan === planId && previous.cycle === cycle) return null;
+      const wasCommission = stateRef.current.billingModels[hotelId] === "commission";
+      if (previousPlan === planId && previous.cycle === cycle && !wasCommission) return null;
 
       const settings = stateRef.current.settings;
       const target = planFor(planId, settings);
@@ -632,12 +825,13 @@ export function SubscriptionProvider({ children }: { children: ReactNode }) {
         };
         return {
           ...prev,
+          billingModels: { ...prev.billingModels, [hotelId]: "subscription" },
           subscriptions: { ...prev.subscriptions, [hotelId]: next },
           invoices: invoice ? [invoice, ...prev.invoices] : prev.invoices,
           events: pushEvent(prev, {
             hotelId,
             type: previousPlan === "free" ? "created" : planId === "free" ? "cancelled" : isDowngrade(previousPlan, planId) ? "downgraded" : "upgraded",
-            detail: `${target.name} · ${cycle}${previousPlan !== planId ? ` · was ${planFor(previousPlan, settings).name}` : ""}`,
+            detail: `${target.name} · ${cycle}${wasCommission ? " · switched from pay-as-you-sell" : previousPlan !== planId ? ` · was ${planFor(previousPlan, settings).name}` : ""}`,
             actor,
             source: hotelId === currentTenant.id ? "hotel" : "platform",
             amount: draft.total,
@@ -680,6 +874,7 @@ export function SubscriptionProvider({ children }: { children: ReactNode }) {
         };
         return {
           ...prev,
+          billingModels: { ...prev.billingModels, [hotelId]: "subscription" },
           subscriptions: { ...prev.subscriptions, [hotelId]: next },
           events: pushEvent(prev, {
             hotelId,
@@ -736,6 +931,7 @@ export function SubscriptionProvider({ children }: { children: ReactNode }) {
         };
         return {
           ...prev,
+          billingModels: { ...prev.billingModels, [hotelId]: "subscription" },
           subscriptions: { ...prev.subscriptions, [hotelId]: next },
           events: pushEvent(prev, {
             hotelId,
@@ -1149,6 +1345,328 @@ export function SubscriptionProvider({ children }: { children: ReactNode }) {
     [actor],
   );
 
+  /* Pay-as-you-sell (commission) ------------------------------------ */
+
+  const switchToCommission = useCallback(
+    (
+      hotelId: string,
+      input: { accepted: boolean; acceptedByName: string; acceptedByEmail: string },
+    ): { ok: boolean; error?: string } => {
+      if (!input.accepted) {
+        return { ok: false, error: "Tick the consent checkbox to continue without a subscription." };
+      }
+      const currentSub = stateRef.current.subscriptions[hotelId] ?? subscriptionFor(hotelId);
+      const tenant = tenants.find((item) => item.id === hotelId);
+      if (currentSub.status === "suspended" || tenant?.status === "suspended") {
+        return {
+          ok: false,
+          error: "This workspace is suspended. Ask the Stayora team to reactivate it before changing billing.",
+        };
+      }
+
+      const already = stateRef.current.billingModels[hotelId] === "commission";
+      const now = nowISO();
+      const acceptedByName = input.acceptedByName.trim() || tenant?.ownerName || "Workspace owner";
+      const acceptedByEmail = (input.acceptedByEmail.trim() || tenant?.ownerEmail || "").toLowerCase();
+
+      setState((prev) => {
+        const consent: CommissionConsent = {
+          hotelId,
+          ratePct: COMMISSION_RATE_PCT,
+          consentedAt: now,
+          acceptedBy: acceptedByName,
+          acceptedByEmail,
+          version: COMMISSION_CONSENT_VERSION,
+        };
+        const keepExisting = prev.billingModels[hotelId] === "commission" && prev.consents[hotelId];
+        return {
+          ...prev,
+          billingModels: { ...prev.billingModels, [hotelId]: "commission" },
+          consents: { ...prev.consents, [hotelId]: keepExisting ? prev.consents[hotelId] : consent },
+          events: keepExisting
+            ? prev.events
+            : pushEvent(prev, {
+                hotelId,
+                type: "commission_enabled",
+                detail: `Switched to pay-as-you-sell · ${COMMISSION_RATE_PCT}% of rooms sold monthly · consent accepted by ${acceptedByName}`,
+                actor: acceptedByName,
+                source: hotelId === currentTenant.id ? "hotel" : "platform",
+              }),
+        };
+      });
+
+      if (!already) {
+        auditTenant(hotelId, `Switched to pay-as-you-sell (${COMMISSION_RATE_PCT}% commission) with recorded consent`);
+        notify(
+          hotelId,
+          "Pay as you sell is active",
+          `No subscription fee. Stayora will invoice ${COMMISSION_RATE_PCT}% of the rooms you sell each month.`,
+          "system",
+        );
+      }
+      return { ok: true };
+    },
+    [auditTenant, currentTenant.id, notify, subscriptionFor, tenants],
+  );
+
+  const switchToSubscription = useCallback(
+    (hotelId: string) => {
+      if ((stateRef.current.billingModels[hotelId] ?? "subscription") !== "commission") return;
+      setState((prev) => {
+        const current = prev.subscriptions[hotelId] ?? subscriptionFor(hotelId);
+        const settings = prev.settings;
+        const now = nowISO();
+        const expiresAt = addBillingPeriod(now, "yearly");
+        // Leaving pay-as-you-sell drops the workspace onto the free plan; it can
+        // then pick Starter or Professional from the plans tab (paid at checkout).
+        const next: Subscription = {
+          ...current,
+          planId: "free",
+          cycle: "monthly",
+          status: "free",
+          startedAt: now,
+          expiresAt,
+          nextBillingDate: expiresAt,
+          autoRenew: false,
+          cancelledAt: undefined,
+          graceEndsAt: undefined,
+          previousPlanId: current.planId,
+          updatedAt: now,
+        };
+        return {
+          ...prev,
+          billingModels: { ...prev.billingModels, [hotelId]: "subscription" },
+          subscriptions: { ...prev.subscriptions, [hotelId]: next },
+          events: pushEvent(prev, {
+            hotelId,
+            type: "commission_disabled",
+            detail: "Left pay-as-you-sell — back on subscription billing (Free plan)",
+            actor,
+            source: hotelId === currentTenant.id ? "hotel" : "platform",
+          }),
+        };
+      });
+      updateTenant(hotelId, { plan: "free" });
+      auditTenant(hotelId, "Left pay-as-you-sell billing");
+      notify(
+        hotelId,
+        "Back to subscription billing",
+        "Pay-as-you-sell has ended. You are on the Free plan — pick a subscription plan any time to unlock more capacity.",
+        "system",
+      );
+    },
+    [actor, auditTenant, currentTenant.id, notify, subscriptionFor, updateTenant],
+  );
+
+  const createCommissionInvoice = useCallback(
+    (
+      hotelId: string,
+      periodInput: string,
+      notes?: string,
+      sendTo?: string,
+    ): CommissionInvoice | null => {
+      const tenant = tenants.find((item) => item.id === hotelId);
+      if (!tenant) return null;
+      if ((stateRef.current.billingModels[hotelId] ?? "subscription") !== "commission") return null;
+
+      const usage = commissionUsageFor(hotelId, periodInput);
+      if (usage.roomsSold <= 0 || usage.commission <= 0) return null;
+      const existing = stateRef.current.commissionInvoices.find(
+        (invoice) =>
+          invoice.hotelId === hotelId && invoice.period === usage.period && invoice.status !== "void",
+      );
+      if (existing) return null;
+
+      const now = nowISO();
+      const year = Number(usage.period.slice(0, 4)) || new Date().getFullYear();
+      const recipient = sendTo?.trim() || undefined;
+      const dueAt = recipient
+        ? new Date(Date.now() + COMMISSION_PAYMENT_TERMS_DAYS * 86_400_000).toISOString()
+        : undefined;
+      const invoice: CommissionInvoice = {
+        id: uid("cinv"),
+        number: commissionInvoiceNumber(stateRef.current.commissionInvoices.length, year),
+        hotelId,
+        period: usage.period,
+        periodStart: usage.periodStart,
+        periodEnd: usage.periodEnd,
+        roomsSold: usage.roomsSold,
+        reservations: usage.reservations,
+        roomRevenue: usage.roomRevenue,
+        ratePct: usage.ratePct,
+        commission: usage.commission,
+        currency: tenant.currency,
+        status: recipient ? "sent" : "draft",
+        createdAt: now,
+        createdBy: actor,
+        sentAt: recipient ? now : undefined,
+        dueAt,
+        sentTo: recipient,
+        notes: notes?.trim() || undefined,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        commissionInvoices: [invoice, ...prev.commissionInvoices],
+        events: pushEvent(prev, {
+          hotelId,
+          type: recipient ? "commission_invoice_sent" : "commission_invoice_created",
+          detail: recipient
+            ? `Commission invoice ${invoice.number} raised and sent to ${recipient} · ${periodLabel(invoice.period)} · ${invoice.roomsSold} room-nights · ${formatMoney(invoice.commission, invoice.currency, 2)}${dueAt ? ` · due ${new Date(dueAt).toLocaleDateString("en-GB")}` : ""}`
+            : `Draft commission invoice ${invoice.number} · ${periodLabel(invoice.period)} · ${invoice.roomsSold} room-nights · ${formatMoney(invoice.commission, invoice.currency, 2)}`,
+          actor,
+          source: "platform",
+          amount: invoice.commission,
+          currency: invoice.currency,
+        }),
+      }));
+
+      if (recipient && dueAt) {
+        notify(
+          hotelId,
+          "Commission invoice issued",
+          `Invoice ${invoice.number} for ${periodLabel(invoice.period)}: ${formatMoney(invoice.commission, invoice.currency, 2)} (${invoice.ratePct}% of ${invoice.roomsSold} room-nights sold). Due ${new Date(dueAt).toLocaleDateString("en-GB")}.`,
+          "payment",
+        );
+        auditTenant(hotelId, `Sent commission invoice ${invoice.number}`);
+      }
+      return invoice;
+    },
+    [actor, auditTenant, commissionUsageFor, notify, tenants],
+  );
+
+  const sendCommissionInvoice = useCallback(
+    (invoiceId: string, sentTo?: string): CommissionInvoice | null => {
+      const invoice = stateRef.current.commissionInvoices.find((item) => item.id === invoiceId);
+      if (!invoice || invoice.status === "paid" || invoice.status === "void") return null;
+
+      const tenant = tenants.find((item) => item.id === invoice.hotelId);
+      const recipient = sentTo?.trim() || tenant?.ownerEmail || "billing@stayora.app";
+      const now = nowISO();
+      const firstSend = invoice.status === "draft" || !invoice.sentAt;
+      const dueAt =
+        invoice.dueAt ?? new Date(Date.now() + COMMISSION_PAYMENT_TERMS_DAYS * 86_400_000).toISOString();
+      const updated: CommissionInvoice = {
+        ...invoice,
+        status: invoice.status === "overdue" ? "overdue" : "sent",
+        sentAt: firstSend ? now : invoice.sentAt,
+        dueAt,
+        sentTo: recipient,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        commissionInvoices: prev.commissionInvoices.map((item) =>
+          item.id === invoiceId ? updated : item,
+        ),
+        events: pushEvent(prev, {
+          hotelId: invoice.hotelId,
+          type: "commission_invoice_sent",
+          detail: `Commission invoice ${invoice.number} sent to ${recipient} · ${periodLabel(invoice.period)} · ${formatMoney(invoice.commission, invoice.currency, 2)} due ${new Date(dueAt).toLocaleDateString("en-GB")}`,
+          actor,
+          source: "platform",
+          amount: invoice.commission,
+          currency: invoice.currency,
+        }),
+      }));
+      notify(
+        invoice.hotelId,
+        "Commission invoice issued",
+        `Invoice ${invoice.number} for ${periodLabel(invoice.period)}: ${formatMoney(invoice.commission, invoice.currency, 2)} (${invoice.ratePct}% of ${invoice.roomsSold} room-nights sold). Due ${new Date(dueAt).toLocaleDateString("en-GB")}.`,
+        "payment",
+      );
+      auditTenant(invoice.hotelId, `Sent commission invoice ${invoice.number}`);
+      return updated;
+    },
+    [actor, auditTenant, notify, tenants],
+  );
+
+  const markCommissionInvoicePaid = useCallback(
+    (invoiceId: string, reference?: string) => {
+      const invoice = stateRef.current.commissionInvoices.find((item) => item.id === invoiceId);
+      if (!invoice || invoice.status === "paid" || invoice.status === "void") return;
+      const now = nowISO();
+      const ref = reference?.trim() || undefined;
+      setState((prev) => ({
+        ...prev,
+        commissionInvoices: prev.commissionInvoices.map((item) =>
+          item.id === invoiceId
+            ? { ...item, status: "paid", paidAt: now, reference: ref ?? item.reference }
+            : item,
+        ),
+        events: pushEvent(prev, {
+          hotelId: invoice.hotelId,
+          type: "commission_invoice_paid",
+          detail: `Commission invoice ${invoice.number} marked paid${ref ? ` · ref ${ref}` : ""}`,
+          actor,
+          source: "platform",
+          amount: invoice.commission,
+          currency: invoice.currency,
+        }),
+      }));
+      notify(
+        invoice.hotelId,
+        "Commission invoice paid",
+        `Thank you — commission invoice ${invoice.number} has been marked as paid.`,
+        "payment",
+      );
+      auditTenant(invoice.hotelId, `Marked commission invoice ${invoice.number} paid`);
+    },
+    [actor, auditTenant, notify],
+  );
+
+  const markCommissionInvoiceOverdue = useCallback(
+    (invoiceId: string) => {
+      const invoice = stateRef.current.commissionInvoices.find((item) => item.id === invoiceId);
+      if (!invoice || invoice.status !== "sent") return;
+      setState((prev) => ({
+        ...prev,
+        commissionInvoices: prev.commissionInvoices.map((item) =>
+          item.id === invoiceId ? { ...item, status: "overdue" } : item,
+        ),
+        events: pushEvent(prev, {
+          hotelId: invoice.hotelId,
+          type: "commission_invoice_overdue",
+          detail: `Commission invoice ${invoice.number} marked overdue`,
+          actor,
+          source: "platform",
+          amount: invoice.commission,
+          currency: invoice.currency,
+        }),
+      }));
+      notify(
+        invoice.hotelId,
+        "Commission invoice overdue",
+        `Commission invoice ${invoice.number} (${formatMoney(invoice.commission, invoice.currency, 2)}) is now overdue. Please settle it with the Stayora team.`,
+        "payment",
+      );
+    },
+    [actor, notify],
+  );
+
+  const voidCommissionInvoice = useCallback(
+    (invoiceId: string) => {
+      const invoice = stateRef.current.commissionInvoices.find((item) => item.id === invoiceId);
+      if (!invoice || invoice.status === "paid" || invoice.status === "void") return;
+      setState((prev) => ({
+        ...prev,
+        commissionInvoices: prev.commissionInvoices.map((item) =>
+          item.id === invoiceId ? { ...item, status: "void" } : item,
+        ),
+        events: pushEvent(prev, {
+          hotelId: invoice.hotelId,
+          type: "commission_invoice_void",
+          detail: `Commission invoice ${invoice.number} voided`,
+          actor,
+          source: "platform",
+          amount: invoice.commission,
+          currency: invoice.currency,
+        }),
+      }));
+    },
+    [actor],
+  );
+
   /* Automatic status reconciliation -------------------------------- */
 
   useEffect(() => {
@@ -1165,6 +1683,8 @@ export function SubscriptionProvider({ children }: { children: ReactNode }) {
     const notifications: { title: string; message: string; type: NotificationType }[] = [];
 
     Object.values(stateRef.current.subscriptions).forEach((sub) => {
+      // Pay-as-you-sell workspaces are not gated by subscription expiry.
+      if (stateRef.current.billingModels[sub.hotelId] === "commission") return;
       const next = effectiveStatus(sub);
       if (next === sub.status || (next !== "past_due" && next !== "expired")) return;
       updates[sub.hotelId] = { ...sub, status: next, updatedAt: nowISO() };
@@ -1184,6 +1704,14 @@ export function SubscriptionProvider({ children }: { children: ReactNode }) {
       setState((prev) => ({ ...prev, subscriptions: { ...prev.subscriptions, ...updates } }));
     }
 
+    // Commission invoices left unpaid past their due date become overdue.
+    setState((prev) => {
+      const reconciled = reconcileCommissionInvoices(prev.commissionInvoices);
+      return reconciled === prev.commissionInvoices
+        ? prev
+        : { ...prev, commissionInvoices: reconciled };
+    });
+
     if (!alreadyNotified && notifications.length > 0) {
       notifications.forEach((entry) =>
         addNotification({ ...entry, audience: "all", link: "/subscription", actor: "Stayora Billing" }),
@@ -1197,6 +1725,7 @@ export function SubscriptionProvider({ children }: { children: ReactNode }) {
   }, [currentTenant.id, addNotification]);
 
   useEffect(() => {
+    if ((stateRef.current.billingModels[currentTenant.id] ?? "subscription") === "commission") return;
     const sub = subscriptionFor(currentTenant.id);
     const days = daysUntil(sub.expiresAt);
     if (sub.planId === "free" || sub.status === "cancelled" || sub.status === "suspended") return;
@@ -1227,10 +1756,17 @@ export function SubscriptionProvider({ children }: { children: ReactNode }) {
     setState((prev) => {
       const subscriptions = { ...prev.subscriptions };
       delete subscriptions[hotelId];
+      const billingModels = { ...prev.billingModels };
+      delete billingModels[hotelId];
+      const consents = { ...prev.consents };
+      delete consents[hotelId];
       return {
         ...prev,
         subscriptions,
+        billingModels,
+        consents,
         invoices: prev.invoices.filter((invoice) => invoice.hotelId !== hotelId),
+        commissionInvoices: prev.commissionInvoices.filter((invoice) => invoice.hotelId !== hotelId),
         transactions: prev.transactions.filter((entry) => entry.hotelId !== hotelId),
         addOns: prev.addOns.filter((entry) => entry.hotelId !== hotelId),
         paymentMethods: prev.paymentMethods.filter((entry) => entry.hotelId !== hotelId),
@@ -1274,6 +1810,20 @@ export function SubscriptionProvider({ children }: { children: ReactNode }) {
       subscriptionFor,
       invoiceById,
       removeWorkspaceBilling,
+      billingModel,
+      commissionConsent,
+      commissionRatePct: COMMISSION_RATE_PCT,
+      commissionInvoices,
+      billingModelFor,
+      consentFor,
+      commissionUsageFor,
+      switchToCommission,
+      switchToSubscription,
+      createCommissionInvoice,
+      sendCommissionInvoice,
+      markCommissionInvoicePaid,
+      markCommissionInvoiceOverdue,
+      voidCommissionInvoice,
     }),
     [
       state,
@@ -1307,6 +1857,19 @@ export function SubscriptionProvider({ children }: { children: ReactNode }) {
       subscriptionFor,
       invoiceById,
       removeWorkspaceBilling,
+      billingModel,
+      commissionConsent,
+      commissionInvoices,
+      billingModelFor,
+      consentFor,
+      commissionUsageFor,
+      switchToCommission,
+      switchToSubscription,
+      createCommissionInvoice,
+      sendCommissionInvoice,
+      markCommissionInvoicePaid,
+      markCommissionInvoiceOverdue,
+      voidCommissionInvoice,
     ],
   );
 
@@ -1335,11 +1898,15 @@ export function useEntitlements() {
   const { db } = useStore();
   const { currentTenant } = useTenant();
   const { staffSeats } = useAuth();
-  const { subscription, addOnIds, settings, effective, usable } = useSubscription();
+  const { subscription, addOnIds, settings, effective, usable, billingModel } = useSubscription();
+  const isCommission = billingModel === "commission";
 
   const entitlements: Entitlements = useMemo(
-    () => resolveEntitlements(subscription.planId, addOnIds, settings),
-    [subscription.planId, addOnIds, settings],
+    () =>
+      isCommission
+        ? commissionEntitlements(settings)
+        : resolveEntitlements(subscription.planId, addOnIds, settings),
+    [isCommission, subscription.planId, addOnIds, settings],
   );
 
   const usage = useMemo<UsageSnapshot>(() => {
@@ -1398,6 +1965,7 @@ export function useEntitlements() {
     requiredFor,
     plan: planFor(entitlements.planId, settings),
     settings,
+    billingModel,
     formatLimit,
   };
 }

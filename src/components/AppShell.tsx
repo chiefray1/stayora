@@ -143,7 +143,7 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
   const { user, signOut } = useAuth();
   const { db } = useStore();
   const { tenants, currentTenant, switchTenant } = useTenant();
-  const { plan, canModule } = useEntitlements();
+  const { plan, canModule, billingModel } = useEntitlements();
   const pendingTasks = db.tasks.filter((t) => t.status === "pending" || t.status === "in-progress").length;
   const roomFloors = new Set(db.rooms.map((room) => room.floor)).size;
   const canSwitchWorkspace = user?.role === "Superadmin" && isPlatformAdmin(user.email);
@@ -168,7 +168,7 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
         <div className="flex items-center justify-between gap-1">
           <p className="text-[9px] uppercase tracking-[0.16em] text-noir-muted">Workspace</p>
           <span className="rounded-full border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-[8px] font-semibold uppercase tracking-wide text-brand-bright">
-            {plan.name.replace("Stayora ", "")}
+            {billingModel === "commission" ? "Pay as you sell" : plan.name.replace("Stayora ", "")}
           </span>
         </div>
         {canSwitchWorkspace ? (
