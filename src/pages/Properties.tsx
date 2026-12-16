@@ -1,7 +1,9 @@
 import { useState } from "react";
 import { Building2, CheckCircle2, Globe2, MapPin, Palette, Plus, RotateCcw, Save, Settings2, Trash2 } from "lucide-react";
-import { useTenant, PLAN_LIMITS, totalFloors, totalRooms, type Branch, type BranchType } from "../lib/tenants";
+import { useTenant, totalFloors, totalRooms, type Branch, type BranchType } from "../lib/tenants";
 import { TIER_LABEL, usd } from "../lib/plans";
+import { useEntitlements } from "../lib/subscription";
+import { COMMISSION_RATE_PCT } from "../lib/commission";
 import { BRAND_PRESETS, DEFAULT_BRAND_COLOR, normalizeBrandColor } from "../lib/theme";
 import { useStore } from "../lib/store";
 import { Button, Field, Input, Modal, PageHeader, SectionCard, Select, StatCard, StatusPill, cn } from "../components/ui";
@@ -37,7 +39,8 @@ export default function Properties() {
     status: "open" as Branch["status"],
   });
 
-  const limits = PLAN_LIMITS[currentTenant.plan];
+  const { plan, planId, limits, billingModel } = useEntitlements();
+  const isCommission = billingModel === "commission";
   const rooms = totalRooms(currentTenant);
 
   const saveConfig = (event: React.FormEvent) => {
@@ -95,7 +98,7 @@ export default function Properties() {
       )}
 
       <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
-        <StatCard label="Properties" value={String(currentTenant.branches.length)} hint={`${TIER_LABEL[currentTenant.plan]} plan`} icon={Building2} tone="noir" />
+        <StatCard label="Properties" value={String(currentTenant.branches.length)} hint={`${isCommission ? "Pay as you sell" : TIER_LABEL[planId]} plan`} icon={Building2} tone="noir" />
         <StatCard label="Keys on rack" value={String(db.rooms.length)} hint={`Portfolio total ${rooms}`} icon={MapPin} />
         <StatCard label="Floors" value={String(totalFloors(currentTenant))} hint="Across all properties" icon={Globe2} />
         <StatCard label="Currency" value={currentTenant.currency} hint={currentTenant.timezone} icon={Settings2} />
@@ -183,15 +186,27 @@ export default function Properties() {
           </form>
         </SectionCard>
 
-        <SectionCard title="Plan & limits" subtitle={`${TIER_LABEL[currentTenant.plan]} subscription`}>
+        <SectionCard
+          title="Plan & limits"
+          subtitle={isCommission ? `Pay as you sell · ${COMMISSION_RATE_PCT}% of rooms sold monthly` : `${TIER_LABEL[planId]} subscription`}
+        >
           <div className="space-y-3">
             <div className="rounded-lg border border-border bg-muted/30 px-3 py-2">
-              <p className="text-[10px] uppercase tracking-wide text-muted-foreground">Monthly price</p>
-              <p className="font-display text-2xl font-semibold">{usd(limits.price)}</p>
+              <p className="text-[10px] uppercase tracking-wide text-muted-foreground">
+                {isCommission ? "Commission" : "Monthly price"}
+              </p>
+              <p className="font-display text-2xl font-semibold">
+                {isCommission ? `${COMMISSION_RATE_PCT}% of rooms sold` : usd(plan.monthly)}
+              </p>
+              {isCommission && (
+                <p className="mt-0.5 text-[11px] text-muted-foreground">
+                  No monthly subscription — every Stayora feature and the online booking engine are unlocked.
+                </p>
+              )}
             </div>
             {[
               { label: "Keys on rack", used: db.rooms.length, limit: limits.rooms },
-              { label: "Properties", used: currentTenant.branches.length, limit: limits.branches },
+              { label: "Properties", used: currentTenant.branches.length, limit: limits.properties },
               { label: "Staff seats", used: db.staff.length, limit: limits.staff },
             ].map((row) => {
               const pct = Math.min(100, Math.round((row.used / Math.max(1, row.limit)) * 100));

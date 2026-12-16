@@ -22,6 +22,7 @@ import { canAccessPath } from "../lib/permissions";
 import { useStore } from "../lib/store";
 import { useTenant } from "../lib/tenants";
 import { useEntitlements } from "../lib/subscription";
+import { COMMISSION_RATE_PCT } from "../lib/commission";
 import { addDays, naira, todayISO, todayLabel } from "../lib/format";
 import { occupancyWeek } from "../lib/seed";
 import { channelPerformance } from "../lib/channels";
@@ -40,7 +41,8 @@ export default function Dashboard() {
   const { db, checkIn, checkOut } = useStore();
   const { user } = useAuth();
   const { currentTenant } = useTenant();
-  const { canModule, plan } = useEntitlements();
+  const { canModule, plan, billingModel } = useEntitlements();
+  const isCommission = billingModel === "commission";
   const location = useLocation();
   const welcome = (location.state as { welcome?: string } | null)?.welcome;
   const welcomeKey = `stayora.welcome.${currentTenant.id}`;
@@ -142,17 +144,19 @@ export default function Dashboard() {
           </span>
           <div className="min-w-0 flex-1">
             <p className="text-sm font-semibold">
-              Welcome{welcome ? `, ${welcome}` : ""} — your workspace is live on {plan.name}.
+              {isCommission
+                ? `Welcome${welcome ? `, ${welcome}` : ""} — your workspace is live on pay as you sell.`
+                : `Welcome${welcome ? `, ${welcome}` : ""} — your workspace is live on ${plan.name}.`}
             </p>
             <p className="mt-0.5 text-xs text-muted-foreground">
-              You are the Superadmin. The Free package covers {plan.limits.rooms} rooms and{" "}
-              {plan.limits.staff} staff seats. Upgrade any time to unlock more rooms, more staff and the
-              bigger modules.
+              {isCommission
+                ? `You are the Superadmin. Every Stayora feature is unlocked — ${plan.limits.rooms} rooms, ${plan.limits.staff} staff seats and ${plan.limits.properties} properties, plus the online booking engine and every module. No monthly subscription: Stayora invoices ${COMMISSION_RATE_PCT}% of the rooms you sell each month.`
+                : `You are the Superadmin. The Free package covers ${plan.limits.rooms} rooms and ${plan.limits.staff} staff seats. Upgrade any time to unlock more rooms, more staff and the bigger modules.`}
             </p>
           </div>
           <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
             <Link to="/subscription" className={buttonClass("primary", "sm", "flex-1 sm:flex-none")}>
-              Upgrade plan <ArrowUpRight className="size-3.5" />
+              {isCommission ? "Billing & commission" : "Upgrade plan"} <ArrowUpRight className="size-3.5" />
             </Link>
             <Link to="/team" className={buttonClass("outline", "sm", "flex-1 sm:flex-none")}>
               Invite staff

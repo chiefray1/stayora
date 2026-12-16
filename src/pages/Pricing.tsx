@@ -26,20 +26,28 @@ import {
   type BillingCycle,
   type PlanId,
 } from "../lib/plans";
-import { cn } from "../components/ui";
+import {
+  COMMISSION_RATE_PCT,
+  commissionConsentStatement,
+} from "../lib/commission";
+import { Modal, cn } from "../components/ui";
+import { SignupForm } from "../components/SignupForm";
 
-const planCopy: Record<PlanId, { blurb: string; cta: string; features: string[] }> = {
-  free: {
-    blurb: "For small guest houses and new hospitality businesses finding their feet.",
-    cta: "Start free",
-    features: [
-      "5 rooms · 2 staff accounts",
-      "1 property · 50 reservations / month",
-      "Reservations, guests & check-in",
-      "Invoicing and daily sales reports",
-      "1 GB document storage",
-    ],
-  },
+const fullSuite = DEFAULT_PLANS.professional;
+
+const paygCopy = {
+  blurb: "Full access to every Stayora feature with no monthly fee — for hotels that would rather pay as they sell.",
+  features: [
+    "Every Stayora feature unlocked — no module limits",
+    `${fullSuite.limits.rooms} rooms · ${fullSuite.limits.staff} staff · ${fullSuite.limits.properties} properties`,
+    `Unlimited reservations · ${fullSuite.limits.storageGb} GB storage`,
+    "Restaurant POS, kitchen, laundry & inventory",
+    "Accounting, payroll, HR, CRM, WhatsApp & AI",
+    "Online booking engine, OTA channels & API access",
+  ],
+};
+
+const planCopy: Record<"starter" | "professional", { blurb: string; cta: string; features: string[] }> = {
   starter: {
     blurb: "For growing hotels ready to run food, stock and finance in one system.",
     cta: "Start with Starter",
@@ -65,30 +73,40 @@ const planCopy: Record<PlanId, { blurb: string; cta: string; features: string[] 
 };
 
 const comparison: { label: string; icon: typeof BedDouble; values: Record<PlanId, string> }[] = [
-  { label: "Rooms", icon: BedDouble, values: { free: "5", starter: "30", professional: "100" } },
-  { label: "Staff accounts", icon: Users, values: { free: "2", starter: "10", professional: "30" } },
-  { label: "Properties", icon: Layers, values: { free: "1", starter: "1", professional: "3" } },
-  { label: "Reservations / month", icon: Gauge, values: { free: "50", starter: "Unlimited", professional: "Unlimited" } },
-  { label: "Document storage", icon: HardDrive, values: { free: "1 GB", starter: "10 GB", professional: "50 GB" } },
+  {
+    label: "Monthly fee",
+    icon: BadgePercent,
+    values: {
+      free: `${COMMISSION_RATE_PCT}% of rooms sold`,
+      starter: `${usd(DEFAULT_PLANS.starter.monthly)} / month`,
+      professional: `${usd(DEFAULT_PLANS.professional.monthly)} / month`,
+    },
+  },
+  { label: "Rooms", icon: BedDouble, values: { free: "100", starter: "30", professional: "100" } },
+  { label: "Staff accounts", icon: Users, values: { free: "30", starter: "10", professional: "30" } },
+  { label: "Properties", icon: Layers, values: { free: "3", starter: "1", professional: "3" } },
+  { label: "Reservations / month", icon: Gauge, values: { free: "Unlimited", starter: "Unlimited", professional: "Unlimited" } },
+  { label: "Document storage", icon: HardDrive, values: { free: "50 GB", starter: "10 GB", professional: "50 GB" } },
   { label: "Reservations & front desk", icon: BedDouble, values: { free: "Included", starter: "Included", professional: "Included" } },
-  { label: "Restaurant & bar POS", icon: Zap, values: { free: "—", starter: "Included", professional: "Included" } },
-  { label: "Kitchen, laundry & inventory", icon: Layers, values: { free: "—", starter: "Included", professional: "Included" } },
-  { label: "Accounting & procurement", icon: Gauge, values: { free: "Basic", starter: "Included", professional: "Advanced" } },
-  { label: "HR, payroll & attendance", icon: Users, values: { free: "—", starter: "Attendance", professional: "Full payroll" } },
-  { label: "CRM, loyalty & WhatsApp", icon: Sparkles, values: { free: "—", starter: "—", professional: "Included" } },
-  { label: "AI assistant & OTA channels", icon: Sparkles, values: { free: "—", starter: "—", professional: "Included" } },
-  { label: "API access & audit logs", icon: ShieldCheck, values: { free: "—", starter: "—", professional: "Included" } },
-  { label: "Support", icon: CircleHelp, values: { free: "Community", starter: "Email", professional: "Priority" } },
+  { label: "Online booking engine", icon: Sparkles, values: { free: "Included", starter: "Add-on", professional: "Add-on" } },
+  { label: "Restaurant & bar POS", icon: Zap, values: { free: "Included", starter: "Included", professional: "Included" } },
+  { label: "Kitchen, laundry & inventory", icon: Layers, values: { free: "Included", starter: "Included", professional: "Included" } },
+  { label: "Accounting & procurement", icon: Gauge, values: { free: "Advanced", starter: "Included", professional: "Advanced" } },
+  { label: "HR, payroll & attendance", icon: Users, values: { free: "Full payroll", starter: "Attendance", professional: "Full payroll" } },
+  { label: "CRM, loyalty & WhatsApp", icon: Sparkles, values: { free: "Included", starter: "—", professional: "Included" } },
+  { label: "AI assistant & OTA channels", icon: Sparkles, values: { free: "Included", starter: "—", professional: "Included" } },
+  { label: "API access & audit logs", icon: ShieldCheck, values: { free: "Included", starter: "—", professional: "Included" } },
+  { label: "Support", icon: CircleHelp, values: { free: "Priority", starter: "Email", professional: "Priority" } },
 ];
 
 const faqs = [
   {
     q: "Can I use Stayora without a subscription?",
-    a: "Yes. Instead of a monthly plan you can choose pay-as-you-sell and consent to pay Stayora 3% of all rooms you sell monthly. You get the full Professional suite and are invoiced monthly in your hotel's currency based on the room-nights you sold. You can switch back to a subscription plan at any time from Subscription & billing.",
+    a: `Yes — choose Pay as you sell. Tick the consent box under the Pay as you sell package and the sign-up form opens. You get every Stayora feature unlocked (the full Professional suite plus the online booking engine) with no monthly fee. Instead, Stayora invoices ${COMMISSION_RATE_PCT}% of the room revenue from rooms you sell each month, payable within 14 days. You can switch to a subscription plan at any time from Subscription & billing.`,
   },
   {
     q: "Can I change plans later?",
-    a: "Yes. Upgrades apply immediately and we prorate the difference. Downgrades take effect at the end of your billing period. You can switch between monthly and annual billing at any time.",
+    a: "Yes. Upgrades apply immediately and we prorate the difference. Downgrades take effect at the end of your billing period. You can move between pay as you sell and a subscription plan, or between monthly and annual billing, at any time.",
   },
   {
     q: "What happens to my data if I downgrade?",
@@ -96,7 +114,7 @@ const faqs = [
   },
   {
     q: "Do you charge per property or per room?",
-    a: "Plans include a fixed number of properties and rooms. Professional covers three properties and 100 rooms. Need more? Add extra rooms, staff seats or properties from the add-on marketplace in your billing dashboard.",
+    a: "Plans include a fixed number of properties and rooms. Pay as you sell includes three properties and 100 rooms; Professional covers the same. Need more? Add extra rooms, staff seats or properties from the add-on marketplace in your billing dashboard.",
   },
   {
     q: "How does annual billing work?",
@@ -104,7 +122,7 @@ const faqs = [
   },
   {
     q: "Is there a free trial?",
-    a: "New workspaces start with a full trial of the features on your chosen plan. At the end of the trial you can pick Free or a paid plan — we never charge you automatically without a payment method on file.",
+    a: "New workspaces start with a full trial of the features on your chosen plan. At the end of the trial you can pick Pay as you sell or a paid plan — we never charge you automatically without a payment method on file.",
   },
   {
     q: "Which payment methods do you accept?",
@@ -115,6 +133,13 @@ const faqs = [
 export default function Pricing() {
   const [cycle, setCycle] = useState<BillingCycle>("monthly");
   const [openFaq, setOpenFaq] = useState<number | null>(0);
+  const [paygConsent, setPaygConsent] = useState(false);
+  const [signupOpen, setSignupOpen] = useState(false);
+
+  const closeSignup = () => {
+    setSignupOpen(false);
+    setPaygConsent(false);
+  };
 
   return (
     <div className="min-h-screen bg-white text-[#0b1f33]">
@@ -135,7 +160,7 @@ export default function Pricing() {
               to="/signup"
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#0f766e] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-[#0d655e]"
             >
-              Start free <ArrowRight className="size-3.5" />
+              Get started <ArrowRight className="size-3.5" />
             </Link>
           </div>
         </div>
@@ -155,7 +180,8 @@ export default function Pricing() {
             </h1>
             <p className="mx-auto mt-4 max-w-2xl text-sm leading-relaxed text-white/65 sm:text-base">
               Reservations, restaurant, housekeeping, accounting, payroll and guest messaging in one
-              platform. Start free, upgrade when the hotel grows.
+              platform. Start on pay as you sell — {COMMISSION_RATE_PCT}% of rooms sold monthly — or pick a
+              flat monthly plan.
             </p>
             <div className="mt-7 inline-flex rounded-xl border border-white/15 bg-white/5 p-1">
               {(["monthly", "yearly"] as BillingCycle[]).map((option) => (
@@ -176,13 +202,70 @@ export default function Pricing() {
                 </button>
               ))}
             </div>
-            <p className="mt-3 text-[11px] text-white/45">All prices in USD · cancel anytime</p>
+            <p className="mt-3 text-[11px] text-white/45">
+              Paid plans in USD · cancel anytime · pay as you sell is {COMMISSION_RATE_PCT}% of rooms sold monthly
+            </p>
           </div>
         </section>
 
         <section id="plans" className="relative mx-auto -mt-10 max-w-6xl px-4 sm:px-5">
           <div className="grid gap-4 lg:grid-cols-3">
             {PLAN_ORDER.map((planId) => {
+              if (planId === "free") {
+                return (
+                  <div
+                    key={planId}
+                    className="relative flex flex-col rounded-2xl border border-[#0f766e]/40 bg-white p-6 shadow-[0_18px_50px_-30px_rgba(11,31,51,0.45)]"
+                  >
+                    <span className="absolute -top-3 left-6 rounded-full bg-[#5eead4] px-3 py-1 text-[9px] font-bold uppercase tracking-[0.18em] text-[#0b1f33]">
+                      No subscription
+                    </span>
+                    <div>
+                      <h2 className="font-display text-xl font-semibold">Pay as you sell</h2>
+                      <p className="mt-1.5 min-h-10 text-[12px] leading-relaxed text-slate-500">{paygCopy.blurb}</p>
+                    </div>
+                    <div className="mt-5 flex items-end gap-1.5">
+                      <span className="font-display text-4xl font-semibold tracking-tight">{COMMISSION_RATE_PCT}%</span>
+                      <span className="pb-1 text-xs text-slate-500">of rooms you sell monthly</span>
+                    </div>
+                    <p className="mt-1 text-[11px] text-slate-400">No monthly fee · billed monthly in arrears</p>
+
+                    <label
+                      className={cn(
+                        "mt-5 flex cursor-pointer items-start gap-3 rounded-xl border px-3.5 py-3 text-left transition",
+                        paygConsent
+                          ? "border-[#0f766e] bg-[#0f766e]/[0.08]"
+                          : "border-slate-300 bg-slate-50/70 hover:border-[#0f766e]/60 hover:bg-[#0f766e]/[0.04]",
+                      )}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={paygConsent}
+                        onChange={(event) => {
+                          const checked = event.target.checked;
+                          setPaygConsent(checked);
+                          if (checked) setSignupOpen(true);
+                        }}
+                        className="mt-0.5 size-4 shrink-0 cursor-pointer accent-[#0f766e]"
+                      />
+                      <span className="min-w-0 text-[12px] font-semibold leading-snug text-[#0b1f33]">
+                        {commissionConsentStatement(COMMISSION_RATE_PCT)}
+                        <span className="mt-1 block text-[11px] font-normal leading-relaxed text-slate-500">
+                          Tick to open the sign-up form — every Stayora feature unlocked.
+                        </span>
+                      </span>
+                    </label>
+
+                    <ul className="mt-5 space-y-2.5 border-t border-slate-100 pt-5 text-[12px]">
+                      {paygCopy.features.map((feature) => (
+                        <li key={feature} className="flex items-start gap-2 text-slate-600">
+                          <Check className="mt-0.5 size-3.5 shrink-0 text-[#0f766e]" /> {feature}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                );
+              }
               const plan = DEFAULT_PLANS[planId];
               const copy = planCopy[planId];
               const price = cycle === "yearly" ? plan.yearly : plan.monthly;
@@ -209,11 +292,9 @@ export default function Pricing() {
                     <span className="pb-1 text-xs text-slate-500">/{cycle === "yearly" ? "year" : "month"}</span>
                   </div>
                   <p className="mt-1 text-[11px] text-slate-400">
-                    {plan.monthly === 0
-                      ? "Free forever · no card required"
-                      : cycle === "yearly"
-                        ? `${usd(monthlyEquivalent(planId, "yearly"))}/mo equivalent · save ${usd(annualSaving(planId))}`
-                        : `${usd(plan.yearly)} billed annually`}
+                    {cycle === "yearly"
+                      ? `${usd(monthlyEquivalent(planId, "yearly"))}/mo equivalent · save ${usd(annualSaving(planId))}`
+                      : `${usd(plan.yearly)} billed annually`}
                   </p>
                   <Link
                     to="/signup"
@@ -237,26 +318,6 @@ export default function Pricing() {
               );
             })}
           </div>
-          <div className="mt-4 flex flex-col items-start gap-4 rounded-2xl border border-[#0f766e]/30 bg-gradient-to-r from-[#0f766e]/[0.08] via-white to-transparent p-6 shadow-[0_18px_50px_-34px_rgba(11,31,51,0.45)] sm:flex-row sm:items-center">
-            <span className="grid size-11 shrink-0 place-items-center rounded-xl bg-[#0f766e]/10 text-[#0f766e]">
-              <BadgePercent className="size-5" />
-            </span>
-            <div className="min-w-0 flex-1">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-[#0f766e]">Without subscription</p>
-              <h3 className="mt-1 font-display text-xl font-semibold">Pay as you sell — 3% of all rooms you sell monthly</h3>
-              <p className="mt-1 text-xs leading-relaxed text-slate-500">
-                Skip the monthly fee and consent to pay Stayora 3% of the room revenue you sell each month. You get the full
-                Professional suite with unlimited reservations, and pay nothing in months with no rooms sold. Tick the consent
-                box in your billing dashboard to switch, and Stayora invoices the 3% monthly.
-              </p>
-            </div>
-            <Link
-              to="/signup"
-              className="inline-flex shrink-0 items-center gap-2 rounded-xl border border-[#0f766e] px-4 py-2.5 text-xs font-semibold text-[#0f766e] transition hover:bg-[#0f766e] hover:text-white"
-            >
-              Start without a subscription <ArrowRight className="size-3.5" />
-            </Link>
-          </div>
           <p className="mt-5 text-center text-[11px] text-slate-400">
             Need more than 100 rooms? <Link to="/auth" className="font-semibold text-[#0f766e] hover:underline">Talk to us about a custom plan</Link> or add capacity from your billing dashboard.
           </p>
@@ -273,8 +334,14 @@ export default function Pricing() {
                 <tr className="bg-slate-50">
                   <th className="px-4 py-3 font-semibold text-slate-500">Capability</th>
                   {PLAN_ORDER.map((planId) => (
-                    <th key={planId} className={cn("px-4 py-3 text-center font-semibold", planId === "professional" ? "text-[#0f766e]" : "text-[#0b1f33]")}>
-                      {DEFAULT_PLANS[planId].name.replace("Stayora ", "")}
+                    <th
+                      key={planId}
+                      className={cn(
+                        "px-4 py-3 text-center font-semibold",
+                        planId === "professional" || planId === "free" ? "text-[#0f766e]" : "text-[#0b1f33]",
+                      )}
+                    >
+                      {planId === "free" ? "Pay as you sell" : DEFAULT_PLANS[planId].name.replace("Stayora ", "")}
                     </th>
                   ))}
                 </tr>
@@ -336,7 +403,8 @@ export default function Pricing() {
             <div className="relative">
               <h2 className="font-display text-2xl font-semibold sm:text-3xl">Run tonight's shift on Stayora</h2>
               <p className="mx-auto mt-2 max-w-xl text-sm text-white/60">
-                Start on the free plan, bring your rooms online in minutes, and upgrade only when the hotel needs more.
+                Start on pay as you sell — {COMMISSION_RATE_PCT}% of rooms sold monthly with every feature
+                unlocked — or pick a monthly plan when the hotel needs more.
               </p>
               <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
                 <Link to="/signup" className="inline-flex items-center gap-2 rounded-xl bg-[#0f766e] px-5 py-3 text-sm font-semibold text-white transition hover:bg-[#0d655e]">
@@ -346,7 +414,9 @@ export default function Pricing() {
                   Explore the demo <ArrowUpRight className="size-4" />
                 </Link>
               </div>
-              <p className="mt-4 text-[11px] text-white/40">No card required for Free · prices in USD · cancel anytime</p>
+              <p className="mt-4 text-[11px] text-white/40">
+                No monthly fee on pay as you sell · paid plans in USD · cancel anytime
+              </p>
             </div>
           </div>
         </section>
@@ -362,6 +432,16 @@ export default function Pricing() {
           </Link>
         </div>
       </footer>
+
+      <Modal
+        open={signupOpen}
+        onClose={closeSignup}
+        title="Create your hotel on pay as you sell"
+        description={`Consent: ${commissionConsentStatement(COMMISSION_RATE_PCT)} Every Stayora feature unlocked — no monthly subscription.`}
+        width="lg"
+      >
+        <SignupForm consentGiven={paygConsent} compact />
+      </Modal>
     </div>
   );
 }

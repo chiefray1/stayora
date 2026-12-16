@@ -1,5 +1,5 @@
-import { useEffect } from "react";
-import { BrowserRouter, Link, Navigate, Outlet, Route, Routes, useLocation } from "react-router-dom";
+import { useEffect, useLayoutEffect } from "react";
+import { BrowserRouter, Link, Navigate, Outlet, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { PowerOff } from "lucide-react";
 import { AuthProvider, useAuth } from "./lib/auth";
 import { StoreProvider } from "./lib/store";
@@ -117,12 +117,61 @@ function WorkspaceAccessGate() {
   );
 }
 
+interface PendingCommissionSignup {
+  tenantId: string;
+  acceptedByName: string;
+  acceptedByEmail: string;
+}
+
+/**
+ * Completes a self-serve pay-as-you-sell signup on the freshly mounted
+ * workspace provider: records the hotel's 3% consent, switches billing to
+ * commission and leaves the welcome handoff intact.
+ */
+function CommissionSignupActivator() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const { currentTenant } = useTenant();
+  const { billingModel, switchToCommission } = useSubscription();
+  const state = location.state as
+    | { welcome?: string; signupCommission?: PendingCommissionSignup }
+    | null;
+  const pending = state?.signupCommission;
+
+  useLayoutEffect(() => {
+    if (!pending || pending.tenantId !== currentTenant.id) return;
+    if (billingModel !== "commission") {
+      switchToCommission(currentTenant.id, {
+        accepted: true,
+        acceptedByName: pending.acceptedByName,
+        acceptedByEmail: pending.acceptedByEmail,
+      });
+    }
+    navigate(`${location.pathname}${location.search}`, {
+      replace: true,
+      state: state?.welcome ? { welcome: state.welcome } : undefined,
+    });
+  }, [
+    pending,
+    billingModel,
+    currentTenant.id,
+    location.pathname,
+    location.search,
+    state?.welcome,
+    switchToCommission,
+    navigate,
+  ]);
+
+  return null;
+}
+
 function WorkspaceRoutes() {
   const { currentTenant } = useTenant();
   return (
     <AuthProvider>
       <StoreProvider key={currentTenant.id}>
         <SubscriptionProvider>
+        <CommissionSignupActivator />
         <ScrollToTop />
         <Routes>
           <Route path="/" element={<Landing />} />

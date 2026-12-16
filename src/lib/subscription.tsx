@@ -1369,31 +1369,40 @@ export function SubscriptionProvider({ children }: { children: ReactNode }) {
       const acceptedByName = input.acceptedByName.trim() || tenant?.ownerName || "Workspace owner";
       const acceptedByEmail = (input.acceptedByEmail.trim() || tenant?.ownerEmail || "").toLowerCase();
 
-      setState((prev) => {
-        const consent: CommissionConsent = {
-          hotelId,
-          ratePct: COMMISSION_RATE_PCT,
-          consentedAt: now,
-          acceptedBy: acceptedByName,
-          acceptedByEmail,
-          version: COMMISSION_CONSENT_VERSION,
-        };
-        const keepExisting = prev.billingModels[hotelId] === "commission" && prev.consents[hotelId];
-        return {
-          ...prev,
-          billingModels: { ...prev.billingModels, [hotelId]: "commission" },
-          consents: { ...prev.consents, [hotelId]: keepExisting ? prev.consents[hotelId] : consent },
-          events: keepExisting
-            ? prev.events
-            : pushEvent(prev, {
-                hotelId,
-                type: "commission_enabled",
-                detail: `Switched to pay-as-you-sell · ${COMMISSION_RATE_PCT}% of rooms sold monthly · consent accepted by ${acceptedByName}`,
-                actor: acceptedByName,
-                source: hotelId === currentTenant.id ? "hotel" : "platform",
-              }),
-        };
-      });
+      const prev = stateRef.current;
+      const consent: CommissionConsent = {
+        hotelId,
+        ratePct: COMMISSION_RATE_PCT,
+        consentedAt: now,
+        acceptedBy: acceptedByName,
+        acceptedByEmail,
+        version: COMMISSION_CONSENT_VERSION,
+      };
+      const keepExisting = prev.billingModels[hotelId] === "commission" && prev.consents[hotelId];
+      const next: BillingState = {
+        ...prev,
+        billingModels: { ...prev.billingModels, [hotelId]: "commission" },
+        consents: { ...prev.consents, [hotelId]: keepExisting ? prev.consents[hotelId] : consent },
+        events: keepExisting
+          ? prev.events
+          : pushEvent(prev, {
+              hotelId,
+              type: "commission_enabled",
+              detail: `Switched to pay-as-you-sell · ${COMMISSION_RATE_PCT}% of rooms sold monthly · consent accepted by ${acceptedByName}`,
+              actor: acceptedByName,
+              source: hotelId === currentTenant.id ? "hotel" : "platform",
+            }),
+      };
+      stateRef.current = next;
+      setState(next);
+      // Persist immediately: a brand-new workspace signs up by switching tenant,
+      // which remounts this provider before the state update commits, so the
+      // stored copy is what the new workspace loads.
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // storage unavailable — the in-memory update still applies
+      }
 
       if (!already) {
         auditTenant(hotelId, `Switched to pay-as-you-sell (${COMMISSION_RATE_PCT}% commission) with recorded consent`);
