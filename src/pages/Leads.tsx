@@ -286,7 +286,7 @@ export default function Leads() {
     <div>
       <PageHeader
         eyebrow="Growth"
-        title="Lead engine"
+        title="Lead generator"
         description="Generate leads with shareable capture pages, connect your hotel email and send promotional campaigns that fill rooms."
         actions={
           <>
@@ -654,7 +654,7 @@ export default function Leads() {
 
               <div className="rounded-xl border border-primary/25 bg-accent p-3.5">
                 <p className="flex items-center gap-1.5 text-xs font-semibold">
-                  <Sparkles className="size-3.5 text-gold" /> Lead engine playbook
+                  <Sparkles className="size-3.5 text-gold" /> Lead generator playbook
                 </p>
                 <ol className="mt-2 list-inside list-decimal space-y-1.5 text-[11px] leading-relaxed text-muted-foreground">
                   <li>Share a capture page link or QR code on social, your website and at reception.</li>

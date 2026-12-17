@@ -1,5 +1,5 @@
 /**
- * Lead engine domain logic: lead scoring, capture pages, audience segments,
+ * Lead generator domain logic: lead scoring, capture pages, audience segments,
  * email connection validation and campaign delivery simulation.
  *
  * Pure TypeScript (no React) so the same rules can run in the browser and in
@@ -270,7 +270,7 @@ export function composeLead(input: NewLeadInput): Lead {
   const name = input.name.trim();
   const email = input.email.trim().toLowerCase();
   const source = input.source ?? "Manual";
-  const actor = input.actor ?? "Lead engine";
+  const actor = input.actor ?? "Lead generator";
   const originText = input.formId
     ? "Captured through a lead capture page"
     : source === "Manual"
@@ -761,7 +761,7 @@ export function createLeadSeed({
       {
         id: `act-lead-${index + 1}-1`,
         at: createdAt,
-        author: spec.source === "Lead capture page" ? "Lead capture page" : "Lead engine",
+        author: spec.source === "Lead capture page" ? "Lead capture page" : "Lead generator",
         text: spec.formId
           ? "Captured through a lead capture page"
           : `Enquiry received via ${spec.source}`,

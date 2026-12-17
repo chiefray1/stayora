@@ -109,7 +109,7 @@ export default function LeadCapture() {
           <div>
             <p className="font-display text-lg font-semibold leading-none">Stayora</p>
             <p className="mt-0.5 text-[9px] font-semibold uppercase tracking-[0.22em] text-slate-500">
-              Lead engine
+              Lead generator
             </p>
           </div>
         </Link>
@@ -359,7 +359,7 @@ export default function LeadCapture() {
         </div>
 
         <p className="mt-6 text-center text-[11px] text-slate-400">
-          Capture pages by Stayora Lead engine · helping {tenant.name} respond to every enquiry faster.
+          Capture pages by Stayora Lead generator · helping {tenant.name} respond to every enquiry faster.
         </p>
       </main>
     </div>

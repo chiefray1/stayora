@@ -481,7 +481,7 @@ export interface AiSignal {
 }
 
 /* ------------------------------------------------------------------ *
- * Lead engine: leads, capture pages, sender email and campaigns
+ * Lead generator: leads, capture pages, sender email and campaigns
  * ------------------------------------------------------------------ */
 
 export type LeadStatus = "new" | "contacted" | "qualified" | "converted" | "lost";

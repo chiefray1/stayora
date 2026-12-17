@@ -10,7 +10,7 @@ entitlements and an add-on marketplace.
   kitchen display, laundry, spa & gym, events & venues
 - **Revenue** — payments, accounting, billing & invoices, booking channels, reports & analytics,
   restaurant & bar POS
-- **Growth** — lead engine (capture pages, pipeline, sender email, promotional email campaigns),
+- **Growth** — lead generator (capture pages, pipeline, sender email, promotional email campaigns),
   CRM & marketing, loyalty, WhatsApp agent, optional online booking system
 - **People** — HR & attendance, attendance clock, payroll & staff, roles & permissions
 - **Supplies** — inventory, procurement, transport, documents
@@ -51,7 +51,7 @@ entitlements and an add-on marketplace.
 - Activity: a merged feed of workspace creation, new users, billing events and hotel audit entries.
 - The console is fully responsive — tables collapse to cards on phones and the action bars wrap.
 
-## Lead engine
+## Lead generator
 
 - `/leads` (Professional, and included automatically for pay-as-you-sell workspaces) generates
   leads with shareable capture pages, scores every enquiry by intent, tracks follow-ups and

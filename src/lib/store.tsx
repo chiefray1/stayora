@@ -1360,7 +1360,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, []);
 
   /* ---------------------------------------------------------------- *
-   * Lead engine: leads, capture pages, sender email and campaigns
+   * Lead generator: leads, capture pages, sender email and campaigns
    * ---------------------------------------------------------------- */
 
   const reloadDb = useCallback(() => {
@@ -1482,7 +1482,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               }
             : entry,
         ),
-        activity: [activityEntry(`Lead converted to guest · ${lead.name}`, "Lead engine"), ...prev.activity],
+        activity: [activityEntry(`Lead converted to guest · ${lead.name}`, "Lead generator"), ...prev.activity],
       }));
       return guest;
     },
