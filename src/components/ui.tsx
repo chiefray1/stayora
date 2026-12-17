@@ -218,6 +218,16 @@ const statusTones: Record<string, string> = {
   past_due: "bg-amber-50 text-amber-700 border-amber-200",
   commission: "bg-[#0f766e]/10 text-[#0f766e] border-[#0f766e]/30",
   renovation: "bg-orange-50 text-orange-700 border-orange-200",
+  new: "bg-sky-50 text-sky-700 border-sky-200",
+  contacted: "bg-indigo-50 text-indigo-700 border-indigo-200",
+  qualified: "bg-emerald-50 text-emerald-700 border-emerald-200",
+  converted: "bg-emerald-50 text-emerald-700 border-emerald-200",
+  lost: "bg-slate-100 text-slate-600 border-slate-200",
+  live: "bg-emerald-50 text-emerald-700 border-emerald-200",
+  opened: "bg-sky-50 text-sky-700 border-sky-200",
+  clicked: "bg-violet-50 text-violet-700 border-violet-200",
+  bounced: "bg-rose-50 text-rose-700 border-rose-200",
+  unsubscribed: "bg-slate-100 text-slate-600 border-slate-200",
 };
 
 export function StatusPill({ status, className }: { status: string; className?: string }) {

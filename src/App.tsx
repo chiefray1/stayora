@@ -20,6 +20,8 @@ import Rooms from "./pages/Rooms";
 import Guests from "./pages/Guests";
 import Housekeeping from "./pages/Housekeeping";
 import Crm from "./pages/Crm";
+import Leads from "./pages/Leads";
+import LeadCapture from "./pages/LeadCapture";
 import Reports from "./pages/Reports";
 import Channels from "./pages/Channels";
 import Payments from "./pages/Payments";
@@ -178,6 +180,7 @@ function WorkspaceRoutes() {
           <Route path="/auth" element={<Auth />} />
           <Route path="/signup" element={<Signup />} />
           <Route path="/book" element={<BookingGate><Book /></BookingGate>} />
+          <Route path="/lead/:tenantId/:slug" element={<LeadCapture />} />
           <Route path="/pricing" element={<Pricing />} />
           <Route path="/privacy" element={<Policies />} />
           <Route path="/refund" element={<Policies />} />
@@ -197,6 +200,7 @@ function WorkspaceRoutes() {
                 <Route path="/spa" element={<Spa />} />
                 <Route path="/events" element={<Events />} />
                 <Route path="/crm" element={<Crm />} />
+                <Route path="/leads" element={<Leads />} />
                 <Route path="/loyalty" element={<Loyalty />} />
                 <Route path="/reports" element={<Reports />} />
                 <Route path="/channels" element={<Channels />} />

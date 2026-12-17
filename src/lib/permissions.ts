@@ -9,6 +9,7 @@ const PATH_MODULE: Record<string, string> = {
   "/housekeeping": "housekeeping",
   "/maintenance": "maintenance",
   "/crm": "crm",
+  "/leads": "leads",
   "/reports": "reports",
   "/channels": "reports",
   "/payments": "payments",

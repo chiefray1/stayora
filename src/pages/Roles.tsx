@@ -28,6 +28,7 @@ const modules: { id: string; label: string }[] = [
   { id: "housekeeping", label: "Housekeeping" },
   { id: "maintenance", label: "Maintenance" },
   { id: "crm", label: "CRM & marketing" },
+  { id: "leads", label: "Lead engine" },
   { id: "reports", label: "Reports" },
   { id: "payments", label: "Payments" },
   { id: "accounting", label: "Accounting" },

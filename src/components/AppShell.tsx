@@ -25,6 +25,7 @@ import {
   Link2,
   LockKeyhole,
   LogOut,
+  Magnet,
   Menu,
   MessageCircle,
   Package,
@@ -93,6 +94,7 @@ const groups: { label: string; items: NavItem[] }[] = [
   {
     label: "Growth",
     items: [
+      { to: "/leads", label: "Lead engine", icon: Magnet },
       { to: "/crm", label: "CRM & marketing", icon: MessageCircle },
       { to: "/loyalty", label: "Loyalty", icon: Gift },
       { to: "/whatsapp", label: "WhatsApp agent", icon: Sparkles },

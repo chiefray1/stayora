@@ -10,7 +10,8 @@ entitlements and an add-on marketplace.
   kitchen display, laundry, spa & gym, events & venues
 - **Revenue** — payments, accounting, billing & invoices, booking channels, reports & analytics,
   restaurant & bar POS
-- **Growth** — CRM & marketing, loyalty, WhatsApp agent, optional online booking system
+- **Growth** — lead engine (capture pages, pipeline, sender email, promotional email campaigns),
+  CRM & marketing, loyalty, WhatsApp agent, optional online booking system
 - **People** — HR & attendance, attendance clock, payroll & staff, roles & permissions
 - **Supplies** — inventory, procurement, transport, documents
 - **Platform** — admin console, subscription & billing, integrations & API, security & audit, AI studio,
@@ -49,6 +50,21 @@ entitlements and an add-on marketplace.
   role, disable or re-enable a login, remove an account, and export the directory as CSV.
 - Activity: a merged feed of workspace creation, new users, billing events and hotel audit entries.
 - The console is fully responsive — tables collapse to cards on phones and the action bars wrap.
+
+## Lead engine
+
+- `/leads` (Professional, and included automatically for pay-as-you-sell workspaces) generates
+  leads with shareable capture pages, scores every enquiry by intent, tracks follow-ups and
+  converts qualified leads into guest profiles.
+- Each capture page publishes at `/lead/:tenantId/:slug` with no sign-in required, so it can be
+  shared on social, embedded on the hotel website or printed as a QR code. Views, enquiries and
+  conversion are counted on the page card.
+- Hotels connect the mailbox campaigns are sent from (Gmail, Outlook, Zoho, Yahoo or custom SMTP)
+  with an app password. The password is masked and never shown again.
+- Promotional campaigns can be written from scratch or from a template, checked against a pre-send
+  list, saved as drafts or scheduled, then sent to a chosen audience; opens, clicks and bounces are
+  reported per campaign. Open dashboards stay in sync when a guest submits a capture page in
+  another browser tab.
 
 ## Plans, add-ons and branding
 

@@ -480,6 +480,156 @@ export interface AiSignal {
   confidence: number;
 }
 
+/* ------------------------------------------------------------------ *
+ * Lead engine: leads, capture pages, sender email and campaigns
+ * ------------------------------------------------------------------ */
+
+export type LeadStatus = "new" | "contacted" | "qualified" | "converted" | "lost";
+
+export type LeadSource =
+  | "Lead capture page"
+  | "Booking engine"
+  | "Website form"
+  | "Walk-in / QR"
+  | "Phone enquiry"
+  | "Referral"
+  | "Social media"
+  | "Corporate outreach"
+  | "Manual";
+
+export interface LeadActivity {
+  id: string;
+  at: string;
+  author: string;
+  text: string;
+}
+
+export interface Lead {
+  id: string;
+  name: string;
+  email: string;
+  phone: string;
+  company?: string;
+  /** What the guest asked about, e.g. "Weekend escape · Deluxe room". */
+  interest: string;
+  source: LeadSource;
+  status: LeadStatus;
+  /** 0–100 intent score used to prioritise follow-up. */
+  score: number;
+  /** Estimated booking value in workspace currency. */
+  value: number;
+  travelDate?: string;
+  guests?: number;
+  notes?: string;
+  tags: string[];
+  formId?: string;
+  createdAt: string;
+  lastActivityAt: string;
+  convertedGuestId?: string;
+  activities: LeadActivity[];
+}
+
+export interface LeadCaptureFields {
+  email: boolean;
+  phone: boolean;
+  company: boolean;
+  travelDate: boolean;
+  message: boolean;
+}
+
+export interface LeadCaptureForm {
+  id: string;
+  name: string;
+  slug: string;
+  headline: string;
+  description: string;
+  offer: string;
+  fields: LeadCaptureFields;
+  ctaLabel: string;
+  thankYou: string;
+  status: "live" | "paused";
+  views: number;
+  submissions: number;
+  createdAt: string;
+}
+
+export type EmailProviderId = "Gmail" | "Outlook" | "Zoho Mail" | "Yahoo Mail" | "Custom SMTP";
+
+export interface EmailAccount {
+  id: string;
+  provider: EmailProviderId;
+  /** The hotel's connected sending address. */
+  email: string;
+  senderName: string;
+  replyTo: string;
+  host: string;
+  port: number;
+  username: string;
+  /** Masked hint only — real passwords never leave the provider. */
+  maskedSecret: string;
+  status: "connected" | "disconnected";
+  connectedAt: string;
+  lastVerifiedAt?: string;
+  dailyLimit: number;
+  signature?: string;
+  footerAddress?: string;
+}
+
+export type LeadAudienceId =
+  | "all-leads"
+  | "new-leads"
+  | "contacted-qualified"
+  | "qualified-leads"
+  | "capture-page"
+  | "past-guests"
+  | "vip-guests";
+
+export type EmailCampaignStatus = "draft" | "scheduled" | "sent";
+
+export type EmailRecipientStatus = "delivered" | "opened" | "clicked" | "bounced" | "unsubscribed";
+
+export interface EmailRecipient {
+  leadId?: string;
+  name: string;
+  email: string;
+  status: EmailRecipientStatus;
+  sentAt: string;
+}
+
+export interface EmailCampaign {
+  id: string;
+  name: string;
+  subject: string;
+  preheader: string;
+  heading: string;
+  body: string;
+  ctaLabel: string;
+  ctaUrl: string;
+  offerCode?: string;
+  audience: LeadAudienceId;
+  status: EmailCampaignStatus;
+  scheduledFor?: string;
+  sentAt?: string;
+  createdAt: string;
+  updatedAt: string;
+  fromName?: string;
+  fromEmail?: string;
+  recipients: EmailRecipient[];
+}
+
+export interface EmailTemplate {
+  id: string;
+  name: string;
+  category: "Offer" | "Seasonal" | "Corporate" | "Event";
+  subject: string;
+  preheader: string;
+  heading: string;
+  body: string;
+  ctaLabel: string;
+  ctaUrl: string;
+  offerCode?: string;
+}
+
 export interface Database {
   rooms: Room[];
   reservations: Reservation[];
@@ -512,6 +662,11 @@ export interface Database {
   webhooks: Webhook[];
   auditLogs: AuditLog[];
   aiSignals: AiSignal[];
+  leads: Lead[];
+  leadForms: LeadCaptureForm[];
+  emailAccount: EmailAccount | null;
+  emailCampaigns: EmailCampaign[];
+  emailTemplates: EmailTemplate[];
   seededAt: string;
   dataVersion?: number;
 }

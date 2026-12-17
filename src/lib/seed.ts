@@ -35,6 +35,7 @@ import type {
 } from "./types";
 import { addDays, daysBetween, iso, todayISO } from "./format";
 import { createChannelSeed } from "./channels";
+import { createLeadSeed } from "./leads";
 
 export const PROMO_DISCOUNTS = {
   normal: 30,
@@ -150,6 +151,18 @@ export const statusLabel: Record<string, string> = {
   verified: "Verified",
   expired: "Expired",
   booked: "Booked",
+  new: "New",
+  contacted: "Contacted",
+  qualified: "Qualified",
+  converted: "Converted",
+  lost: "Lost",
+  live: "Live",
+  connected: "Connected",
+  disconnected: "Disconnected",
+  opened: "Opened",
+  clicked: "Clicked",
+  bounced: "Bounced",
+  unsubscribed: "Unsubscribed",
   overdue: "Overdue",
   void: "Void",
   revoked: "Revoked",
@@ -587,9 +600,9 @@ export function seedDatabase(profile: SeedProfile = {}): Database {
   ];
 
   const roles: Role[] = [
-    { id: "role-0", name: "Superadmin", description: "Owner-level access to every module, report and staff account.", users: 1, permissions: ["dashboard", "reservations", "rooms", "guests", "housekeeping", "maintenance", "crm", "reports", "payments", "accounting", "pos", "inventory", "procurement", "hr", "payroll", "transport", "whatsapp", "roles", "kitchen", "laundry", "loyalty", "spa", "events", "billing", "documents", "attendance", "integrations", "security", "ai", "properties", "tenants"] },
-    { id: "role-1", name: "Administrator", description: "Full access to every module, settings and staff accounts.", users: 1, permissions: ["dashboard", "reservations", "rooms", "guests", "housekeeping", "maintenance", "crm", "reports", "payments", "accounting", "pos", "inventory", "procurement", "hr", "payroll", "transport", "whatsapp", "roles", "kitchen", "laundry", "loyalty", "spa", "events", "billing", "documents", "attendance", "integrations", "security", "ai", "properties"] },
-    { id: "role-2", name: "Manager", description: "Operations oversight with reporting and approvals.", users: 2, permissions: ["dashboard", "reservations", "rooms", "guests", "housekeeping", "maintenance", "crm", "reports", "payments", "inventory", "hr", "kitchen", "laundry", "loyalty", "spa", "events", "billing", "documents", "attendance", "ai", "properties"] },
+    { id: "role-0", name: "Superadmin", description: "Owner-level access to every module, report and staff account.", users: 1, permissions: ["dashboard", "reservations", "rooms", "guests", "housekeeping", "maintenance", "crm", "leads", "reports", "payments", "accounting", "pos", "inventory", "procurement", "hr", "payroll", "transport", "whatsapp", "roles", "kitchen", "laundry", "loyalty", "spa", "events", "billing", "documents", "attendance", "integrations", "security", "ai", "properties", "tenants"] },
+    { id: "role-1", name: "Administrator", description: "Full access to every module, settings and staff accounts.", users: 1, permissions: ["dashboard", "reservations", "rooms", "guests", "housekeeping", "maintenance", "crm", "leads", "reports", "payments", "accounting", "pos", "inventory", "procurement", "hr", "payroll", "transport", "whatsapp", "roles", "kitchen", "laundry", "loyalty", "spa", "events", "billing", "documents", "attendance", "integrations", "security", "ai", "properties"] },
+    { id: "role-2", name: "Manager", description: "Operations oversight with reporting and approvals.", users: 2, permissions: ["dashboard", "reservations", "rooms", "guests", "housekeeping", "maintenance", "crm", "leads", "reports", "payments", "inventory", "hr", "kitchen", "laundry", "loyalty", "spa", "events", "billing", "documents", "attendance", "ai", "properties"] },
     { id: "role-3", name: "Front desk", description: "Check-in/out, reservations and guest profiles.", users: 4, permissions: ["dashboard", "reservations", "rooms", "guests", "payments", "transport", "maintenance", "loyalty", "spa", "events", "billing", "documents", "laundry"] },
     { id: "role-4", name: "Housekeeping", description: "Room board, laundry and task assignment only.", users: 6, permissions: ["dashboard", "rooms", "housekeeping", "laundry"] },
     { id: "role-5", name: "Accounting", description: "Payments, folios, payroll and financial reports.", users: 2, permissions: ["dashboard", "payments", "accounting", "reports", "payroll", "procurement", "billing", "documents"] },
@@ -1015,6 +1028,12 @@ export function seedDatabase(profile: SeedProfile = {}): Database {
     { id: "ai-6", kind: "Fraud", title: "Unusual refund pattern flagged", detail: "Three card refunds from the same device within 40 minutes were blocked for manual review.", impact: "₦310,000 protected", confidence: 95 },
   ];
 
+  const leadSeed = createLeadSeed({
+    hotelName: profile.tenantName ?? "Stayora Grand Lagos",
+    city: profile.city ?? "Lagos",
+    today,
+  });
+
   return {
     rooms,
     reservations,
@@ -1047,8 +1066,9 @@ export function seedDatabase(profile: SeedProfile = {}): Database {
     webhooks,
     auditLogs,
     aiSignals,
+    ...leadSeed,
     seededAt: now,
-    dataVersion: 6,
+    dataVersion: 7,
   };
 }
 

@@ -15,6 +15,9 @@ import type {
   ChannelStatus,
   Database,
   DocumentRecord,
+  EmailAccount,
+  EmailCampaign,
+  EmailRecipient,
   Guest,
   HousekeepingTask,
   Integration,
@@ -25,6 +28,10 @@ import type {
   InvoiceType,
   LaundryStage,
   LaundryTicket,
+  Lead,
+  LeadAudienceId,
+  LeadCaptureForm,
+  LeadStatus,
   MaintenanceTicket,
   NotificationType,
   Payment,
@@ -53,9 +60,52 @@ import { availableRoomsOfType, quoteBooking, venueCapacity, venueIsFree, venueQu
 import { bookingRef, daysBetween, todayISO, uid } from "./format";
 import { PLAN_LIMITS, totalRooms, useTenant, type Tenant } from "./tenants";
 import { guardLimit, type GuardResult } from "./entitlements";
+import {
+  LEAD_STATUS_LABEL,
+  audienceTargets,
+  composeLead,
+  deliverToTargets,
+  leadActivity,
+  normalizeEmailAccountInput,
+  uniqueLeadFormSlug,
+  type EmailAccountInput,
+  type NewLeadInput,
+} from "./leads";
 
 const storageKey = (tenantId: string) => `stayora.hms.${tenantId}.v1`;
-const DATA_VERSION = 6;
+const DATA_VERSION = 7;
+
+export interface EmailCampaignInput {
+  name: string;
+  subject: string;
+  preheader: string;
+  heading: string;
+  body: string;
+  ctaLabel: string;
+  ctaUrl: string;
+  offerCode?: string;
+  audience: LeadAudienceId;
+  scheduledFor?: string;
+}
+
+export interface CampaignSendResult {
+  ok: boolean;
+  error?: string;
+  count?: number;
+}
+
+const campaignFields = (input: EmailCampaignInput) => ({
+  name: input.name.trim(),
+  subject: input.subject.trim(),
+  preheader: input.preheader.trim(),
+  heading: input.heading.trim(),
+  body: input.body.trim(),
+  ctaLabel: input.ctaLabel.trim(),
+  ctaUrl: input.ctaUrl.trim(),
+  offerCode: input.offerCode?.trim() || undefined,
+  audience: input.audience,
+  scheduledFor: input.scheduledFor || undefined,
+});
 
 export interface BookingInput {
   guest: { name: string; email: string; phone: string; country: string };
@@ -186,6 +236,30 @@ interface StoreValue {
   addWebhook: (url: string, events: string[]) => void;
   setWebhookStatus: (id: string, status: Webhook["status"]) => void;
   logAudit: (action: string, module: string, actor?: string) => void;
+  reloadDb: () => void;
+  addLead: (input: NewLeadInput) => void;
+  updateLead: (id: string, patch: Partial<Lead>) => void;
+  setLeadStatus: (id: string, status: LeadStatus, note?: string) => void;
+  addLeadNote: (id: string, text: string, author?: string) => void;
+  convertLeadToGuest: (id: string) => Guest | null;
+  addLeadForm: (
+    input: Omit<LeadCaptureForm, "id" | "slug" | "views" | "submissions" | "createdAt" | "status"> & {
+      status?: LeadCaptureForm["status"];
+    },
+  ) => string;
+  updateLeadForm: (id: string, patch: Partial<LeadCaptureForm>) => void;
+  toggleLeadFormStatus: (id: string) => void;
+  deleteLeadForm: (id: string) => void;
+  connectEmailAccount: (input: EmailAccountInput) => void;
+  disconnectEmailAccount: () => void;
+  verifyEmailAccount: () => void;
+  updateEmailAccount: (
+    patch: Partial<Pick<EmailAccount, "senderName" | "replyTo" | "dailyLimit" | "signature" | "footerAddress">>,
+  ) => void;
+  saveEmailCampaign: (input: EmailCampaignInput, id?: string) => string;
+  sendEmailCampaign: (id: string, input?: EmailCampaignInput) => CampaignSendResult;
+  sendNewEmailCampaign: (input: EmailCampaignInput) => CampaignSendResult;
+  deleteEmailCampaign: (id: string) => void;
   resetDemo: () => void;
 }
 
@@ -225,6 +299,14 @@ const loadDb = (tenant: Tenant): Database => {
           webhooks: Array.isArray(parsed.webhooks) ? parsed.webhooks : seed.webhooks,
           auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : seed.auditLogs,
           aiSignals: Array.isArray(parsed.aiSignals) && parsed.aiSignals.length ? parsed.aiSignals : seed.aiSignals,
+          leads: Array.isArray(parsed.leads) ? parsed.leads : seed.leads,
+          leadForms: Array.isArray(parsed.leadForms) ? parsed.leadForms : seed.leadForms,
+          emailAccount: parsed.emailAccount === undefined ? seed.emailAccount : parsed.emailAccount,
+          emailCampaigns: Array.isArray(parsed.emailCampaigns) ? parsed.emailCampaigns : seed.emailCampaigns,
+          emailTemplates:
+            Array.isArray(parsed.emailTemplates) && parsed.emailTemplates.length
+              ? parsed.emailTemplates
+              : seed.emailTemplates,
           dataVersion: DATA_VERSION,
         } as Database;
       }
@@ -247,11 +329,33 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     try {
-      localStorage.setItem(storageKey(currentTenant.id), JSON.stringify(db));
+      const key = storageKey(currentTenant.id);
+      const serialized = JSON.stringify(db);
+      // Skip redundant writes (e.g. after reloading from another tab) so synced
+      // tabs settle instead of echoing storage events back and forth.
+      if (localStorage.getItem(key) === serialized) return;
+      localStorage.setItem(key, serialized);
     } catch {
       // storage full — keep running in memory
     }
   }, [db, currentTenant.id]);
+
+  // Keep the workspace in sync when another tab changes it — for example a
+  // guest submitting a public lead capture page while this dashboard is open.
+  useEffect(() => {
+    const key = storageKey(currentTenant.id);
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== key || !event.newValue) return;
+      try {
+        const next = JSON.parse(event.newValue) as Partial<Database>;
+        if (next && next.dataVersion === DATA_VERSION) setDb(loadDb(currentTenant));
+      } catch {
+        // ignore malformed cross-tab writes
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [currentTenant]);
 
   const createBooking = useCallback(
     (input: BookingInput): BookingResult => {
@@ -1255,6 +1359,346 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }));
   }, []);
 
+  /* ---------------------------------------------------------------- *
+   * Lead engine: leads, capture pages, sender email and campaigns
+   * ---------------------------------------------------------------- */
+
+  const reloadDb = useCallback(() => {
+    setDb(loadDb(currentTenant));
+  }, [currentTenant]);
+
+  const addLead = useCallback((input: NewLeadInput) => {
+    const lead = composeLead(input);
+    setDb((prev) => ({
+      ...prev,
+      leads: [lead, ...prev.leads],
+      leadForms: input.formId
+        ? prev.leadForms.map((form) =>
+            form.id === input.formId ? { ...form, submissions: form.submissions + 1 } : form,
+          )
+        : prev.leadForms,
+    }));
+  }, []);
+
+  const updateLead = useCallback((id: string, patch: Partial<Lead>) => {
+    setDb((prev) => ({
+      ...prev,
+      leads: prev.leads.map((lead) => (lead.id === id ? { ...lead, ...patch, id: lead.id } : lead)),
+    }));
+  }, []);
+
+  const setLeadStatus = useCallback((id: string, status: LeadStatus, note?: string) => {
+    const now = new Date().toISOString();
+    setDb((prev) => ({
+      ...prev,
+      leads: prev.leads.map((lead) => {
+        if (lead.id !== id || lead.status === status) return lead;
+        const text = note?.trim() || `Status moved to ${LEAD_STATUS_LABEL[status]}`;
+        return {
+          ...lead,
+          status,
+          lastActivityAt: now,
+          activities: [...lead.activities, leadActivity("Reservations", text, now)],
+        };
+      }),
+    }));
+  }, []);
+
+  const addLeadNote = useCallback((id: string, text: string, author = "Reservations") => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const now = new Date().toISOString();
+    setDb((prev) => ({
+      ...prev,
+      leads: prev.leads.map((lead) =>
+        lead.id === id
+          ? {
+              ...lead,
+              lastActivityAt: now,
+              activities: [...lead.activities, leadActivity(author, trimmed, now)],
+            }
+          : lead,
+      ),
+    }));
+  }, []);
+
+  const convertLeadToGuest = useCallback(
+    (id: string): Guest | null => {
+      const lead = db.leads.find((entry) => entry.id === id);
+      if (!lead) return null;
+      const now = new Date().toISOString();
+      const existing = lead.convertedGuestId
+        ? db.guests.find((guest) => guest.id === lead.convertedGuestId)
+        : db.guests.find((guest) => guest.email.toLowerCase() === lead.email.toLowerCase());
+      if (existing) {
+        if (lead.status !== "converted" || lead.convertedGuestId !== existing.id) {
+          setDb((prev) => ({
+            ...prev,
+            leads: prev.leads.map((entry) =>
+              entry.id === id
+                ? {
+                    ...entry,
+                    status: "converted",
+                    convertedGuestId: existing.id,
+                    lastActivityAt: now,
+                    activities: [
+                      ...entry.activities,
+                      leadActivity("Reservations", `Linked to guest profile · ${existing.name}`, now),
+                    ],
+                  }
+                : entry,
+            ),
+          }));
+        }
+        return existing;
+      }
+      const guest: Guest = {
+        id: uid("guest"),
+        name: lead.name,
+        email: lead.email,
+        phone: lead.phone,
+        country: "Nigeria",
+        vip: "None",
+        loyaltyPoints: 0,
+        stays: 0,
+        lifetimeValue: 0,
+        notes: [lead.interest, lead.notes].filter(Boolean).join(" · ") || undefined,
+        createdAt: todayISO(),
+      };
+      setDb((prev) => ({
+        ...prev,
+        guests: [guest, ...prev.guests],
+        leads: prev.leads.map((entry) =>
+          entry.id === id
+            ? {
+                ...entry,
+                status: "converted",
+                convertedGuestId: guest.id,
+                lastActivityAt: now,
+                activities: [
+                  ...entry.activities,
+                  leadActivity("Reservations", `Converted into a guest profile · ${guest.name}`, now),
+                ],
+              }
+            : entry,
+        ),
+        activity: [activityEntry(`Lead converted to guest · ${lead.name}`, "Lead engine"), ...prev.activity],
+      }));
+      return guest;
+    },
+    [db],
+  );
+
+  const addLeadForm = useCallback(
+    (
+      input: Omit<LeadCaptureForm, "id" | "slug" | "views" | "submissions" | "createdAt" | "status"> & {
+        status?: LeadCaptureForm["status"];
+      },
+    ) => {
+      const id = uid("form");
+      setDb((prev) => {
+        const slug = uniqueLeadFormSlug(
+          input.name || input.headline || "offer",
+          prev.leadForms.map((form) => form.slug),
+        );
+        const form: LeadCaptureForm = {
+          ...input,
+          id,
+          slug,
+          status: input.status ?? "live",
+          views: 0,
+          submissions: 0,
+          createdAt: todayISO(),
+        };
+        return { ...prev, leadForms: [form, ...prev.leadForms] };
+      });
+      return id;
+    },
+    [],
+  );
+
+  const updateLeadForm = useCallback((id: string, patch: Partial<LeadCaptureForm>) => {
+    setDb((prev) => ({
+      ...prev,
+      leadForms: prev.leadForms.map((form) => (form.id === id ? { ...form, ...patch, id: form.id } : form)),
+    }));
+  }, []);
+
+  const toggleLeadFormStatus = useCallback((id: string) => {
+    setDb((prev) => ({
+      ...prev,
+      leadForms: prev.leadForms.map((form) =>
+        form.id === id ? { ...form, status: form.status === "live" ? "paused" : "live" } : form,
+      ),
+    }));
+  }, []);
+
+  const deleteLeadForm = useCallback((id: string) => {
+    setDb((prev) => ({ ...prev, leadForms: prev.leadForms.filter((form) => form.id !== id) }));
+  }, []);
+
+  const connectEmailAccount = useCallback((input: EmailAccountInput) => {
+    const normalized = normalizeEmailAccountInput(input);
+    const now = new Date().toISOString();
+    setDb((prev) => ({
+      ...prev,
+      emailAccount: {
+        ...normalized,
+        id: prev.emailAccount?.id ?? uid("mail"),
+        status: "connected",
+        connectedAt: prev.emailAccount?.connectedAt ?? now,
+        lastVerifiedAt: now,
+      },
+    }));
+  }, []);
+
+  const disconnectEmailAccount = useCallback(() => {
+    setDb((prev) =>
+      prev.emailAccount ? { ...prev, emailAccount: { ...prev.emailAccount, status: "disconnected" } } : prev,
+    );
+  }, []);
+
+  const verifyEmailAccount = useCallback(() => {
+    setDb((prev) =>
+      prev.emailAccount
+        ? {
+            ...prev,
+            emailAccount: { ...prev.emailAccount, status: "connected", lastVerifiedAt: new Date().toISOString() },
+          }
+        : prev,
+    );
+  }, []);
+
+  const updateEmailAccount = useCallback(
+    (patch: Partial<Pick<EmailAccount, "senderName" | "replyTo" | "dailyLimit" | "signature" | "footerAddress">>) => {
+      setDb((prev) => (prev.emailAccount ? { ...prev, emailAccount: { ...prev.emailAccount, ...patch } } : prev));
+    },
+    [],
+  );
+
+  const saveEmailCampaign = useCallback((input: EmailCampaignInput, id?: string): string => {
+    const campaignId = id ?? uid("camp");
+    const now = new Date().toISOString();
+    const fields = campaignFields(input);
+    setDb((prev) => {
+      const existing = prev.emailCampaigns.find((campaign) => campaign.id === campaignId);
+      const fromName =
+        prev.emailAccount?.status === "connected" ? prev.emailAccount.senderName : existing?.fromName;
+      const fromEmail = prev.emailAccount?.status === "connected" ? prev.emailAccount.email : existing?.fromEmail;
+      if (existing) {
+        return {
+          ...prev,
+          emailCampaigns: prev.emailCampaigns.map((campaign) =>
+            campaign.id === campaignId
+              ? {
+                  ...campaign,
+                  ...fields,
+                  status: campaign.status === "sent" ? campaign.status : fields.scheduledFor ? "scheduled" : "draft",
+                  updatedAt: now,
+                  fromName,
+                  fromEmail,
+                }
+              : campaign,
+          ),
+        };
+      }
+      const campaign: EmailCampaign = {
+        id: campaignId,
+        ...fields,
+        status: fields.scheduledFor ? "scheduled" : "draft",
+        createdAt: now,
+        updatedAt: now,
+        fromName,
+        fromEmail,
+        recipients: [],
+      };
+      return { ...prev, emailCampaigns: [campaign, ...prev.emailCampaigns] };
+    });
+    return campaignId;
+  }, []);
+
+  const sendEmailCampaign = useCallback(
+    (id: string, input?: EmailCampaignInput): CampaignSendResult => {
+      const existing = db.emailCampaigns.find((campaign) => campaign.id === id);
+      if (!existing) return { ok: false, error: "Campaign not found." };
+      const fields: EmailCampaignInput = input ?? {
+        name: existing.name,
+        subject: existing.subject,
+        preheader: existing.preheader,
+        heading: existing.heading,
+        body: existing.body,
+        ctaLabel: existing.ctaLabel,
+        ctaUrl: existing.ctaUrl,
+        offerCode: existing.offerCode,
+        audience: existing.audience,
+        scheduledFor: existing.scheduledFor,
+      };
+      const account = db.emailAccount;
+      if (!account || account.status !== "connected") {
+        return { ok: false, error: "Connect your hotel email address before sending campaigns." };
+      }
+      const targets = audienceTargets(fields.audience, db.leads, db.guests);
+      if (targets.length === 0) {
+        return { ok: false, error: "No recipients match this audience yet. Pick another audience or add a lead first." };
+      }
+      const sentAt = new Date().toISOString();
+      const recipients: EmailRecipient[] = deliverToTargets(targets, sentAt);
+      const normalized = campaignFields(fields);
+      setDb((prev) => ({
+        ...prev,
+        emailCampaigns: prev.emailCampaigns.map((campaign) =>
+          campaign.id === id
+            ? {
+                ...campaign,
+                ...normalized,
+                status: "sent",
+                sentAt,
+                updatedAt: sentAt,
+                fromName: account.senderName,
+                fromEmail: account.email,
+                recipients,
+              }
+            : campaign,
+        ),
+      }));
+      return { ok: true, count: targets.length };
+    },
+    [db],
+  );
+
+  const sendNewEmailCampaign = useCallback(
+    (input: EmailCampaignInput): CampaignSendResult => {
+      const account = db.emailAccount;
+      if (!account || account.status !== "connected") {
+        return { ok: false, error: "Connect your hotel email address before sending campaigns." };
+      }
+      const fields = campaignFields(input);
+      const targets = audienceTargets(fields.audience, db.leads, db.guests);
+      if (targets.length === 0) {
+        return { ok: false, error: "No recipients match this audience yet. Pick another audience or add a lead first." };
+      }
+      const sentAt = new Date().toISOString();
+      const campaign: EmailCampaign = {
+        id: uid("camp"),
+        ...fields,
+        status: "sent",
+        sentAt,
+        createdAt: sentAt,
+        updatedAt: sentAt,
+        fromName: account.senderName,
+        fromEmail: account.email,
+        recipients: deliverToTargets(targets, sentAt),
+      };
+      setDb((prev) => ({ ...prev, emailCampaigns: [campaign, ...prev.emailCampaigns] }));
+      return { ok: true, count: targets.length };
+    },
+    [db],
+  );
+
+  const deleteEmailCampaign = useCallback((id: string) => {
+    setDb((prev) => ({ ...prev, emailCampaigns: prev.emailCampaigns.filter((campaign) => campaign.id !== id) }));
+  }, []);
+
   const resetDemo = useCallback(() => {
     setDb(
       seedDatabase({
@@ -1322,6 +1766,24 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       addWebhook,
       setWebhookStatus,
       logAudit,
+      reloadDb,
+      addLead,
+      updateLead,
+      setLeadStatus,
+      addLeadNote,
+      convertLeadToGuest,
+      addLeadForm,
+      updateLeadForm,
+      toggleLeadFormStatus,
+      deleteLeadForm,
+      connectEmailAccount,
+      disconnectEmailAccount,
+      verifyEmailAccount,
+      updateEmailAccount,
+      saveEmailCampaign,
+      sendEmailCampaign,
+      sendNewEmailCampaign,
+      deleteEmailCampaign,
       resetDemo,
     }),
     [
@@ -1379,6 +1841,24 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       addWebhook,
       setWebhookStatus,
       logAudit,
+      reloadDb,
+      addLead,
+      updateLead,
+      setLeadStatus,
+      addLeadNote,
+      convertLeadToGuest,
+      addLeadForm,
+      updateLeadForm,
+      toggleLeadFormStatus,
+      deleteLeadForm,
+      connectEmailAccount,
+      disconnectEmailAccount,
+      verifyEmailAccount,
+      updateEmailAccount,
+      saveEmailCampaign,
+      sendEmailCampaign,
+      sendNewEmailCampaign,
+      deleteEmailCampaign,
       resetDemo,
     ],
   );

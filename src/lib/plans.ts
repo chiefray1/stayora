@@ -112,6 +112,7 @@ export const MODULE_META: Record<string, { label: string; group: string }> = {
   attendance: { label: "Attendance", group: "People" },
   roles: { label: "Roles & permissions", group: "People" },
   crm: { label: "CRM & marketing", group: "Growth" },
+  leads: { label: "Lead engine", group: "Growth" },
   loyalty: { label: "Loyalty & rewards", group: "Growth" },
   booking: { label: "Online booking system", group: "Growth" },
   whatsapp: { label: "WhatsApp agents", group: "Growth" },
@@ -141,6 +142,7 @@ export const DEFAULT_MODULE_MIN_PLAN: Record<string, PlanId> = {
   events: "professional",
   transport: "professional",
   crm: "professional",
+  leads: "professional",
   loyalty: "professional",
   channels: "professional",
   hr: "professional",
@@ -182,6 +184,7 @@ const STARTER_MODULES = [
 const PROFESSIONAL_MODULES = [
   ...STARTER_MODULES,
   "crm",
+  "leads",
   "loyalty",
   "whatsapp",
   "channels",
